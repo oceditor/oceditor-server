@@ -11,9 +11,6 @@ export async function registerStaticSite(app: FastifyInstance, ctx: ServerContex
     index: ['index.html']
   })
   app.setNotFoundHandler((request, reply) => {
-    if (request.url.startsWith('/api/')) {
-      return reply.code(404).send({ error: 'not_found', message: '接口不存在' })
-    }
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return reply.code(404).send({ error: 'not_found', message: '资源不存在' })
     }

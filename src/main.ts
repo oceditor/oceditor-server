@@ -1,6 +1,6 @@
 import { ConfigError, parseConfig } from './config'
 import { createServer } from './app'
-import { SERVER_VERSION } from './constants'
+import { SERVER_VERSION, WS_PATH } from './constants'
 
 async function main(): Promise<void> {
   let config
@@ -31,10 +31,13 @@ async function main(): Promise<void> {
     port,
     token: config.token ?? null,
     dataDir: config.dataDir,
-    version: SERVER_VERSION
+    version: SERVER_VERSION,
+    wsPath: WS_PATH
   }
   process.stdout.write(`OCEDITOR_READY ${JSON.stringify(ready)}\n`)
-  process.stderr.write(`[oceditor-server] listening on http://${config.host}:${port}\n`)
+  process.stderr.write(
+    `[oceditor-server] ws://${config.host}:${port}${WS_PATH}（静态站点仍由 HTTP 提供）\n`
+  )
 
   const shutdown = async (): Promise<void> => {
     await app.close()

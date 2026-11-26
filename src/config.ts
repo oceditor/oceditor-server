@@ -38,7 +38,7 @@ export function parseConfig(argv: string[]): ServerConfig {
     host: DEFAULT_HOST,
     port: DEFAULT_PORT,
     dataDir: defaultDataDir(),
-    allowOrigins: [],
+    allowOrigins: ['*'],
     backup: true,
     backupIntervalHours: 24,
     backupRetain: 7,
@@ -126,10 +126,6 @@ export function parseConfig(argv: string[]): ServerConfig {
       `监听非回环地址（${config.host}）时必须提供 --token，否则拒绝启动。`
     )
   }
-  if (config.allowOrigins.includes('*') && !config.token) {
-    throw new ConfigError('--allow-origin * 仅在同时提供 --token 时允许。')
-  }
-
   return config
 }
 

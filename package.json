@@ -1,6 +1,6 @@
 {
   "name": "@oceditor/server",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "OCEditor 本地/局域网服务：持久化、提交保护、快照、导入导出与静态托管",
@@ -22,15 +22,16 @@
     "pack:exe": "node scripts/build-sea.mjs"
   },
   "dependencies": {
-    "@fastify/cors": "^10.0.1",
-    "@fastify/multipart": "^9.0.1",
     "@fastify/static": "^8.0.3",
+    "@fastify/websocket": "^11.0.1",
     "@oceditor/core": "workspace:*",
     "fastify": "^5.2.1",
-    "fflate": "^0.8.2"
+    "fflate": "^0.8.2",
+    "ws": "^8.18.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",
+    "@types/ws": "^8.5.13",
     "tsup": "^8.3.5",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",

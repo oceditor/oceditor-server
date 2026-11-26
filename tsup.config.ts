@@ -10,6 +10,7 @@ export default defineConfig({
   sourcemap: true,
   splitting: false,
   noExternal: [/.*/],
+  external: ['bufferutil', 'utf-8-validate'],
   outExtension: () => ({ js: '.cjs' }),
   banner: { js: '#!/usr/bin/env node' }
 })
