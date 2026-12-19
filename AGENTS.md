@@ -32,11 +32,11 @@ fix(rpc): 修正二进制帧长度前缀的溢出判断
 
 ## 3. 只提交本次改动涉及的文件
 
-- 必须按精确路径暂存：`git add src/rpc/frame.ts tests/frame.test.ts`
+- 必须按精确路径暂存：`git add Program.cs Store.cs`
 - 禁止 `git add -A`、`git add .`、`git add -u`、`git commit -a`
 - 不属于本次任务的未提交改动和未跟踪文件，保持原样
 - 临时文件（`*.tmp`、`*.bak`、调试脚本、日志）提交前删掉
-- 改动协议行为时，同步更新 `ws-protocol.md`，并放在同一次提交里
+- 改动协议行为时，同步更新 `protocol/spec/v2.md`，并放在同一次提交里
 
 ## 4. 明确禁止
 
@@ -44,7 +44,7 @@ fix(rpc): 修正二进制帧长度前缀的溢出判断
 - 禁止 `--no-verify` / `-n`，不得绕过 hook
 - 禁止 `git reset --hard`、`git checkout -- .`、`git clean -fd`、`git stash drop` 等丢弃他人改动的命令
 - 禁止 `git commit --amend` 修改历史提交
-- 禁止提交构建产物与依赖：`dist/`、`dist-*`、`dist-server/`、`release/`、`stage/`、`build/`、`node_modules/`、`.pnpm-store/`、`coverage/`、`.vite/`、`*.log`、`.env*`、运行期数据目录
+- 禁止提交构建产物与依赖：`bin/`、`obj/`、`dist/`、`dist-*`、`release/`、`stage/`、`node_modules/`、`.pnpm-store/`、`*.log`、`.env*`、运行期数据目录
 - 禁止修改 `.git/` 下的任何文件
 
 ## 5. 提交后
@@ -54,10 +54,10 @@ fix(rpc): 修正二进制帧长度前缀的溢出判断
 
 ## 6. 本仓库现状需注意
 
-- 本仓库**没有提交 `.gitignore`**；`node_modules/`、`dist/` 等目前只写在 `.git/info/exclude`（仅本地生效，不随仓库分发）。
+- 本仓库只提交了 C# 工程的 `.gitignore`（忽略 `bin/`、`obj/`、`.vs/`、`*.user`）；其他产物（`node_modules/`、`dist/` 等）只写在 `.git/info/exclude`（仅本地生效）。
 - 因此构建后提交前必须确认暂存区里没有产物：`git status` 看着干净不代表产物已被仓库级规则忽略。
 - 如需新增 `.gitignore`，在提交信息里说明，只加必要条目，不要顺手重构忽略规则。
 
 ## 本仓库常用 scope
 
-`rpc` / `op` / `session` / `frame` / `auth` / `protocol`
+`rpc` / `op` / `session` / `frame` / `auth` / `protocol` / `store` / `backup` / `cli`
