@@ -15,7 +15,12 @@ public sealed class ServerConfig
     public string Host { get; private init; } = "127.0.0.1";
     public int Port { get; private init; } = 4318;
     public string DataDir { get; private init; } = DefaultDataDir();
-    public string? Token { get; private init; }
+    /// <summary>允许非回环明文监听（更推荐放在 TLS 反代之后）。</summary>
+    public bool AllowInsecure { get; private init; }
+    /// <summary>执行 --new-invite 时先签发邀请码再退出。</summary>
+    public string? NewInviteRole { get; private init; }
+    public string? AdminUser { get; private init; }
+    public string? AdminPassword { get; private init; }
     public string? ServeWebui { get; private init; }
     public bool ShowHelp { get; private init; }
     public bool BackupEnabled { get; private init; } = true;
@@ -38,13 +43,25 @@ public sealed class ServerConfig
           --host <addr>        默认 127.0.0.1
           --port <n>           默认 4318，0 表示随机端口
           --data-dir <path>    数据目录
-          --token <secret>     连接令牌；非回环 host 必填
+          --allow-insecure     允许非回环监听且不套 TLS 反向代理（有明文风险，仅限受信内网）
+          --new-invite <role>  签发一次性邀请码并退出（role: server_admin / project_admin / member / viewer）
+          --admin-user <name>  可选：脚本化部署时直接创建（或重置）管理员
+          --admin-password <pwd>  与 --admin-user 同用；会出现在进程参数里
           --serve-webui <dir>  托管 webui 静态站点（SPA 回退）
           --no-backup          关闭定时备份
           --backup-dir <path>  备份目录（默认 <data-dir>/backups）
           --backup-interval-hours <n>  定时备份间隔小时（默认 24，正数）
           --backup-retain <n>  自动备份保留份数（默认 7，正整数）
           --help               显示帮助
+
+        首次启动（空库）：
+          启动后终端会打印一次性引导码（30 分钟有效，用后失效）。
+          本机回环连接可免鉴权直接进入，用引导码创建首个管理员：
+            http://127.0.0.1:4318 → 连接服务器 → 方式选「引导码」
+
+        非回环访问必须走 TLS（wss）：把 oceditor-server 放在 nginx / frp 等反向代理后面终止 TLS，
+        或用 `--allow-insecure` 显式接受明文风险（不推荐，口令与内容都会被旁听）。
+        共享 --token 已彻底移除；旧配置会被提示迁移，不会被静默忽略。
         """;
 
     public static ServerConfig Parse(string[] args)
@@ -52,7 +69,10 @@ public sealed class ServerConfig
         var host = "127.0.0.1";
         var port = 4318;
         var dataDir = DefaultDataDir();
-        string? token = null;
+        var allowInsecure = false;
+        string? newInvite = null;
+        string? adminUser = null;
+        string? adminPassword = null;
         string? serveWebui = null;
         var help = false;
         var backupEnabled = true;
@@ -69,7 +89,13 @@ public sealed class ServerConfig
                 case "--host": host = Next(); break;
                 case "--port": port = int.Parse(Next()); break;
                 case "--data-dir": dataDir = Next(); break;
-                case "--token": token = Next(); break;
+                case "--allow-insecure": allowInsecure = true; break;
+                case "--new-invite": newInvite = Next(); break;
+                case "--admin-user": adminUser = Next(); break;
+                case "--admin-password": adminPassword = Next(); break;
+                case "--token":
+                    throw new ArgumentException(
+                        "--token 已被移除：共享令牌无法区分用户。请改用首启引导码创建账号，或用 --new-invite 签发邀请码");
                 case "--serve-webui": serveWebui = Next(); break;
                 case "--no-backup": backupEnabled = false; break;
                 case "--backup-dir": backupDir = Next(); break;
@@ -99,14 +125,46 @@ public sealed class ServerConfig
             throw new ArgumentException("--serve-webui 目录缺少 index.html");
         }
         var loopback = host is "127.0.0.1" or "localhost" or "::1";
-        if (!loopback && string.IsNullOrEmpty(token)) throw new ArgumentException("非回环 host 必须提供 --token");
+        if (!loopback && !allowInsecure && string.IsNullOrEmpty(serveWebui))
+        {
+            throw new ArgumentException(
+                $"host={host} 不是回环地址：服务端本身不提供 TLS，请置于反向代理后使用 wss://，" +
+                "或加 --allow-insecure 明确接受明文风险");
+        }
+        if (!loopback && allowInsecure)
+        {
+            Console.Error.WriteLine(
+                "[net] 警告：已用 --allow-insecure 放行非回环明文监听。口令派生证明、会话令牌与工程内容都可能被旁听，" +
+                "仅限受信内网临时使用。推荐做法：用 nginx / Caddy 终止 TLS 后反代到 127.0.0.1，或用 frp 把端口转发到本机回环。");
+        }
+        else if (!loopback)
+        {
+            Console.Error.WriteLine(
+                "[net] 警告：非回环监听依赖前置反向代理终止 TLS（对外只暴露 wss://）。" +
+                "请确认代理已透传 Upgrade 与 Sec-WebSocket-Protocol 头；或用 frp 把端口转发到本机回环。");
+        }
+        if (!string.IsNullOrEmpty(adminUser) != !string.IsNullOrEmpty(adminPassword))
+        {
+            throw new ArgumentException("--admin-user 与 --admin-password 必须同时提供");
+        }
+        if (adminPassword is { Length: < 8 })
+        {
+            throw new ArgumentException("--admin-password 至少 8 位");
+        }
+        if (newInvite is not null && newInvite is not ("server_admin" or "project_admin" or "member" or "viewer"))
+        {
+            throw new ArgumentException("--new-invite 的角色必须是 server_admin / project_admin / member / viewer");
+        }
 
         return new ServerConfig
         {
             Host = host,
             Port = port,
             DataDir = Path.GetFullPath(dataDir),
-            Token = token,
+            AllowInsecure = allowInsecure,
+            NewInviteRole = newInvite,
+            AdminUser = adminUser,
+            AdminPassword = adminPassword,
             ServeWebui = serveWebui is null ? null : Path.GetFullPath(serveWebui),
             ShowHelp = help,
             BackupEnabled = backupEnabled,
@@ -138,6 +196,15 @@ internal static class Program
         }
 
         using var store = new Store(config.DataDir);
+        var accounts = new Accounts(store.Db);
+        if (!string.IsNullOrEmpty(config.NewInviteRole))
+        {
+            var invite = accounts.IssueInvite(config.NewInviteRole);
+            Console.WriteLine($"OCEDITOR_INVITE {invite.Token} role={config.NewInviteRole} expiresAt={invite.ExpiresAt}");
+            Console.WriteLine("邀请码一次性有效：客户端「邀请码」方式登录后即失效。");
+            return 0;
+        }
+        BootstrapAccounts(config, accounts);
         using var backups = new BackupManager(
             store,
             config.BackupEnabled,
@@ -171,7 +238,7 @@ internal static class Program
         var startedAt = DateTimeOffset.UtcNow;
         var epochBase = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue);
 
-        app.Map("/ws/v2", context => RpcEndpoint.Handle(context, store, backups, config, startedAt, epochBase));
+        app.Map("/ws/v2", context => RpcEndpoint.Handle(context, store, accounts, backups, config, startedAt, epochBase));
 
         if (config.ServeWebui is not null)
         {
@@ -185,10 +252,10 @@ internal static class Program
         var ready = new Dictionary<string, object?>
         {
             ["port"] = boundPort,
-            ["token"] = config.Token,
             ["dataDir"] = config.DataDir,
             ["version"] = ServerConfig.Version,
-            ["wsPath"] = ProtocolConstants.WsPathV2
+            ["wsPath"] = ProtocolConstants.WsPathV2,
+            ["auth"] = accounts.UserCount() > 0 ? "accounts" : "bootstrap"
         };
         Console.WriteLine($"OCEDITOR_READY {JsonSerializer.Serialize(ready)}");
         Console.Out.Flush();
@@ -196,6 +263,41 @@ internal static class Program
         backups.Schedule();
         await app.WaitForShutdownAsync();
         return 0;
+    }
+
+    /// <summary>
+    /// 启动期账号引导。
+    /// - `--admin-user/--admin-password`：脚本化部署的可选捷径；
+    /// - 空库：打印一次性引导码（30 分钟），本机回环连接免鉴权，用引导码创建首个管理员；
+    /// - 其余情况照常启动，不会有「空库谁都进不来」的死局。
+    /// </summary>
+    private static void BootstrapAccounts(ServerConfig config, Accounts accounts)
+    {
+        if (!string.IsNullOrEmpty(config.AdminUser) && !string.IsNullOrEmpty(config.AdminPassword))
+        {
+            var name = Accounts.NormalizeName(config.AdminUser);
+            var existing = accounts.FindByName(name);
+            if (existing is null)
+            {
+                accounts.CreateUser(name, config.AdminPassword, role: "server_admin", displayName: config.AdminUser);
+                Console.WriteLine($"[auth] 已创建管理员账号 {name}");
+            }
+            else
+            {
+                accounts.SetPassword(existing.Id, config.AdminPassword);
+                Console.WriteLine($"[auth] 已重置管理员账号 {name} 的密码");
+            }
+            return;
+        }
+
+        if (accounts.UserCount() > 0) return;
+
+        var code = accounts.CreateBootstrapCode(TimeSpan.FromMinutes(30));
+        Console.Error.WriteLine(
+            "[auth] 数据库里还没有任何账号，已生成一次性引导码（30 分钟内有效，用后失效）：\n" +
+            $"       BOOTSTRAP-CODE {code}\n" +
+            "       本机回环连接可免登录进入，用该引导码创建首个管理员账号；\n" +
+            "       远程使用请先执行 `oceditor-server --data-dir <dir> --new-invite server_admin` 签发邀请码。");
     }
 
     private static int ResolvePort(WebApplication app, int fallback)
@@ -214,6 +316,7 @@ internal sealed class RpcEndpoint
     public static async Task Handle(
         HttpContext context,
         Store store,
+        Accounts accounts,
         BackupManager backups,
         ServerConfig config,
         DateTimeOffset startedAt,
@@ -233,8 +336,24 @@ internal sealed class RpcEndpoint
             return;
         }
         using var socket = await context.WebSockets.AcceptWebSocketAsync(ProtocolConstants.WsSubprotocolV2);
-        var session = new Session(socket, store, backups, config, startedAt, epochBase);
+        var session = new Session(
+            socket,
+            store,
+            accounts,
+            backups,
+            config,
+            startedAt,
+            epochBase,
+            IsLoopbackPeer(context.Connection.RemoteIpAddress));
         await session.RunAsync(context.RequestAborted);
+    }
+
+    /// <summary>本机回环连接免鉴权：桌面宿主与本地开发无需凭据即可使用。</summary>
+    private static bool IsLoopbackPeer(System.Net.IPAddress? address)
+    {
+        if (address is null) return false;
+        if (System.Net.IPAddress.IsLoopback(address)) return true;
+        return address.IsIPv4MappedToIPv6 && System.Net.IPAddress.IsLoopback(address.MapToIPv4());
     }
 }
 
@@ -242,6 +361,8 @@ internal sealed class Session
 {
     private const int MaxMessageBytes = 1024 * 1024;
     /// <summary>PBKDF2 迭代次数：登录一次算一次，够用又不至于让重连卡顿。</summary>
+    /// <summary>工程数据契约版本：只有工程载荷语义变化时才升，账号表变化不影响它。</summary>
+    private const string DataContractVersion = "3";
     private const int AuthIterations = 120000;
     private const int AuthSaltBytes = 32;
     private const int AuthProofBytes = 32;
@@ -249,31 +370,44 @@ internal sealed class Session
     private const string AuthMode = "pbkdf2-sha256";
     private readonly WebSocket _socket;
     private readonly Store _store;
+    private readonly Accounts _accounts;
     private readonly BackupManager _backups;
     private readonly ServerConfig _config;
     private readonly DateTimeOffset _startedAt;
     private readonly uint _connEpoch;
-    /// <summary>每条连接独立的盐；token 为空时不生成。</summary>
+    /// <summary>每条连接独立的盐；没有任何可登录凭据时不生成。</summary>
     private readonly byte[]? _authSalt;
+    /// <summary>本机回环连接：免鉴权直接可用（桌面宿主与本地开发）。</summary>
+    private readonly bool _loopback;
     private bool _authenticated;
+    private bool _helloSeen;
+    /// <summary>当前会话的凭据（账号登录成功后填充）。</summary>
+    private AccountSession? _session;
+    private int _authFailures;
+    private const int MaxAuthFailures = 5;
 
     public Session(
         WebSocket socket,
         Store store,
+        Accounts accounts,
         BackupManager backups,
         ServerConfig config,
         DateTimeOffset startedAt,
-        uint epochBase)
+        uint epochBase,
+        bool loopbackPeer)
     {
         _socket = socket;
         _store = store;
+        _accounts = accounts;
         _backups = backups;
         _config = config;
         _startedAt = startedAt;
         _connEpoch = epochBase + (uint)RandomNumberGenerator.GetInt32(1, 1000);
-        _authSalt = string.IsNullOrEmpty(config.Token)
-            ? null
-            : RandomNumberGenerator.GetBytes(AuthSaltBytes);
+        _loopback = loopbackPeer;
+        var hasAccounts = accounts.UserCount() > 0;
+        _authSalt = hasAccounts ? RandomNumberGenerator.GetBytes(AuthSaltBytes) : null;
+        // 回环豁免：本地连接不需要任何凭据即可读写
+        _authenticated = _loopback;
     }
 
     public async Task RunAsync(CancellationToken cancellationToken)
@@ -331,7 +465,8 @@ internal sealed class Session
         switch (frame.Type)
         {
             case ProtocolConstants.FrameTypes.Hello:
-                if (_authenticated) throw new ProtocolException("重复 HELLO");
+                if (_helloSeen) throw new ProtocolException("重复 HELLO");
+                _helloSeen = true;
                 await HandleHelloAsync(frame, cancellationToken);
                 return true;
             case ProtocolConstants.FrameTypes.Ping:
@@ -347,8 +482,10 @@ internal sealed class Session
                 await CloseAsync(ProtocolConstants.CloseCodes.ServerShutdown, "bye");
                 return false;
             case ProtocolConstants.FrameTypes.Req:
-                // 未认证时只放行 auth.proof，其他 op 一律按未认证处理
-                if (!_authenticated && frame.OpId != ProtocolConstants.OpIds.AuthProof)
+                // 未认证时只放行 auth.login / auth.bootstrap，其他 op 一律按未认证处理
+                if (!_authenticated &&
+                    frame.OpId != ProtocolConstants.OpIds.AuthLogin &&
+                    frame.OpId != ProtocolConstants.OpIds.AuthBootstrap)
                     throw new ProtocolException("未认证", "unauthorized");
                 await HandleRequestAsync(frame, cancellationToken);
                 return true;
@@ -380,27 +517,14 @@ internal sealed class Session
             return;
         }
 
-        var expectedToken = _config.Token;
-        var tokenConfigured = !string.IsNullOrEmpty(expectedToken);
-        if (tokenConfigured)
+        if (hello.ContainsKey("token"))
         {
-            // 旧客户端仍可能在 HELLO 里带 token：这是兼容路径，命中即认证通过。
-            // 新客户端不带 token，等信息在 HELLO_ACK.auth 里下发后再用 auth.proof 认证。
-            var provided = hello.TryGetValue("token", out var value) ? value as string ?? string.Empty : string.Empty;
-            if (provided.Length > 0)
-            {
-                if (!ConstantTimeEquals(provided, expectedToken!))
-                {
-                    await CloseAsync(ProtocolConstants.CloseCodes.Unauthorized, "token 无效");
-                    throw new ProtocolException("token 无效", "unauthorized");
-                }
-                _authenticated = true;
-            }
+            // 共享令牌已移除：明确拒绝并提示迁移，而不是静默忽略
+            await CloseAsync(ProtocolConstants.CloseCodes.Unauthorized,
+                "共享 token 已移除，请改用账号、API 密钥或邀请码登录");
+            throw new ProtocolException("共享 token 已移除", "unauthorized");
         }
-        else
-        {
-            _authenticated = true;
-        }
+        var hasAccounts = _accounts.UserCount() > 0;
 
         var server = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -410,8 +534,24 @@ internal sealed class Session
             ["uptime"] = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
             ["formats"] = new List<object?> { "oce", "json", "md", "html" },
             ["maxAssetBytes"] = ProtocolConstants.MaxAssetBytes,
-            ["wsPath"] = ProtocolConstants.WsPathV2
+            ["wsPath"] = ProtocolConstants.WsPathV2,
+            // 双字段过渡：老客户端只看 schemaHash，新客户端用 contractVersion + dbEpoch
+            ["contractVersion"] = 1L,
+            ["dbEpoch"] = (long)DatabaseSchema.Version
         };
+
+        var methods = new List<object?>();
+        if (hasAccounts)
+        {
+            methods.Add("password");
+            methods.Add("apikey");
+            methods.Add("session");
+            methods.Add("invite");
+        }
+        if (_loopback)
+        {
+            methods.Add("bootstrap");
+        }
 
         var ack = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -420,20 +560,29 @@ internal sealed class Session
             ["compAlg"] = ProtocolConstants.CompressionAlgorithms.None,
             ["compThreshold"] = ProtocolConstants.CompressionDefaultThreshold,
             ["compMinRatio"] = ProtocolConstants.CompressionDefaultMinRatio,
-            ["schemaHash"] = DatabaseSchema.Version.ToString(),
+            // schemaHash 保持数据契约版本（加账号表不改工程数据语义），
+            // 让 ≤0.2.0 的客户端继续按旧语义判定；新客户端看 server.contractVersion / dbEpoch。
+            ["schemaHash"] = DataContractVersion,
             ["server"] = server,
             ["modOps"] = new List<object?>(),
-            ["caps"] = 0,
-            ["auth"] = tokenConfigured
+            // caps 位 0 = 支持账号与会话（客户端据此显示登录入口）
+            ["caps"] = hasAccounts ? 1 : 0,
+            // 空库时没有连接盐可下发，但仍要告诉回环客户端可以用引导码建号
+            ["auth"] = _authSalt is null
                 ? new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
+                    ["required"] = false,
+                    ["methods"] = _loopback ? new List<object?> { "bootstrap" } : new List<object?>()
+                }
+                : new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
                     ["mode"] = AuthMode,
-                    ["salt"] = Convert.ToBase64String(_authSalt!),
+                    ["salt"] = Convert.ToBase64String(_authSalt),
                     ["iterations"] = (long)AuthIterations,
                     ["digest"] = "sha256",
-                    ["required"] = !_authenticated
+                    ["required"] = !_authenticated,
+                    ["methods"] = methods
                 }
-                : new Dictionary<string, object?>(StringComparer.Ordinal) { ["required"] = false }
         };
 
         await SendAsync(new Frame
@@ -454,58 +603,239 @@ internal sealed class Session
     };
 
     /// <summary>
-    /// 校验 auth.proof：客户端用本连接下发的盐 + PBKDF2 口令派生值，
-    /// 服务端按同一参数重算并常量时间比较。口令本身从不上线路。
+    /// auth.login：未认证连接允许的 op 之一。
+    /// - password：两段式，先取用户盐，再提交 PBKDF2 连接证明（密码不上线路）
+    /// - apikey / session：提交 ocp_&lt;id&gt;_&lt;secret&gt; 令牌（库里只存摘要）
+    /// - invite：用一次性邀请码入场，入场即创建账号并签发设备令牌
     /// </summary>
-    private async Task HandleAuthProofAsync(Frame frame, CancellationToken cancellationToken)
+    private async Task HandleAuthLoginAsync(Frame frame, CancellationToken cancellationToken)
     {
         var request = JsonValues.Normalize(Cbor.Decode(frame.Payload)) as Dictionary<string, object?>
                       ?? new Dictionary<string, object?>(StringComparer.Ordinal);
 
-        if (string.IsNullOrEmpty(_config.Token))
+        if (_authFailures >= MaxAuthFailures)
         {
-            _authenticated = true;
+            await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.RateLimited,
+                "登录尝试过于频繁，请稍后再试", cancellationToken);
+            return;
+        }
+
+        var method = request.GetValueOrDefault("authMethod") as string ?? "password";
+        switch (method)
+        {
+            case "password":
+                await HandlePasswordLoginAsync(frame, request, cancellationToken);
+                return;
+            case "apikey":
+            case "session":
+                await HandleTokenLoginAsync(frame, request, method, cancellationToken);
+                return;
+            case "invite":
+                await HandleInviteLoginAsync(frame, request, cancellationToken);
+                return;
+            default:
+                await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
+                    $"不支持的登录方式：{method}", null, cancellationToken);
+                return;
+        }
+    }
+
+    /// <summary>首启引导：仅本机回环 + 一次性引导码，用来创建首个管理员。</summary>
+    private async Task HandleBootstrapAsync(Frame frame, CancellationToken cancellationToken)
+    {
+        var request = JsonValues.Normalize(Cbor.Decode(frame.Payload)) as Dictionary<string, object?>
+                      ?? new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (!_loopback)
+        {
+            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.Forbidden,
+                "引导码只能在本机回环连接上使用；远程请用邀请码", null, cancellationToken);
+            return;
+        }
+        var code = request.GetValueOrDefault("authCode") as string ?? string.Empty;
+        var name = request.GetValueOrDefault("authUser") as string ?? string.Empty;
+        var password = request.GetValueOrDefault("authPassword") as string ?? string.Empty;
+        if (name.Trim().Length < 2)
+        {
+            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
+                "用户名至少 2 个字符", null, cancellationToken);
+            return;
+        }
+        if (!_accounts.TryConsumeBootstrapCode(code))
+        {
+            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
+                "引导码无效或已过期，请查看服务端启动日志里最新的一次性引导码", null, cancellationToken);
+            return;
+        }
+        var normalized = Accounts.NormalizeName(name);
+        var user = _accounts.FindByName(normalized)
+                   ?? _accounts.CreateUser(normalized, password.Length > 0 ? password : null,
+                       role: "server_admin", displayName: name);
+        var session = _accounts.IssueSession(
+            user,
+            Ids.New("tok"),
+            deviceId: request.GetValueOrDefault("deviceId") as string ?? Ids.New("dev"),
+            deviceName: request.GetValueOrDefault("deviceName") as string ?? "bootstrap",
+            platform: request.GetValueOrDefault("platform") as string ?? "unknown",
+            clientName: request.GetValueOrDefault("clientName") as string ?? "oceditor",
+            clientVersion: request.GetValueOrDefault("clientVersion") as string ?? string.Empty);
+        await CompleteLoginAsync(frame.ReqId, session, cancellationToken);
+    }
+
+    private async Task HandlePasswordLoginAsync(
+        Frame frame,
+        Dictionary<string, object?> request,
+        CancellationToken cancellationToken)
+    {
+        var userText = request.GetValueOrDefault("authUser") as string ?? string.Empty;
+        var proof = request.GetValueOrDefault("authProof") as string ?? string.Empty;
+        var user = _accounts.FindByName(userText);
+
+        // 第一段：只要用户盐，让客户端派生；用户不存在也回 unauthorized，避免枚举
+        if (proof.Length == 0)
+        {
+            if (user is null || user.Disabled || user.PasswordHash is null || _authSalt is null)
+            {
+                await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
+                    "用户名或密码不正确", cancellationToken);
+                return;
+            }
             await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["ok"] = true,
-                ["required"] = false
+                ["step"] = "challenge",
+                ["userSalt"] = Convert.ToBase64String(user.PasswordSalt!),
+                ["passwordIterations"] = (long)Accounts.PasswordIterations,
+                ["iterations"] = (long)AuthIterations
             }, cancellationToken);
             return;
         }
 
-        var mode = request.GetValueOrDefault("authMode") as string ?? AuthMode;
-        var proof = request.GetValueOrDefault("authProof") as string ?? string.Empty;
-        if (mode != AuthMode || proof.Length != 64)
+        if (user is null || user.Disabled || user.PasswordHash is null || _authSalt is null)
         {
-            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
-                $"鉴权证明格式非法：mode={mode}", null, cancellationToken);
+            await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
+                "用户名或密码不正确", cancellationToken);
+            return;
+        }
+        var expected = Accounts.ExpectedProof(user, _authSalt, AuthIterations);
+        if (!ConstantTimeEquals(proof.ToLowerInvariant(), expected))
+        {
+            await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
+                "用户名或密码不正确", cancellationToken);
             return;
         }
 
-        var expected = DeriveProof(_config.Token!, _authSalt!, AuthIterations);
-        if (!ConstantTimeEquals(proof.ToLowerInvariant(), expected))
-        {
-            await CloseAsync(ProtocolConstants.CloseCodes.Unauthorized, "token 无效");
-            throw new ProtocolException("token 无效", "unauthorized");
-        }
+        await CompleteLoginAsync(frame.ReqId, IssueSessionFor(user, request), cancellationToken);
+    }
 
+    private async Task HandleTokenLoginAsync(
+        Frame frame,
+        Dictionary<string, object?> request,
+        string method,
+        CancellationToken cancellationToken)
+    {
+        var tokenText =
+            (request.GetValueOrDefault("authKey") as string)
+            ?? (request.GetValueOrDefault("sessionToken") as string)
+            ?? string.Empty;
+        if (!Accounts.TrySplitToken(tokenText, out _, out _))
+        {
+            await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
+                method == "apikey" ? "API 密钥格式不正确" : "设备令牌格式不正确", cancellationToken);
+            return;
+        }
+        var session = _accounts.ValidateToken(tokenText);
+        if (session is null)
+        {
+            await FailAuthAsync(frame.ReqId,
+                method == "apikey" ? ProtocolConstants.ErrorIds.Unauthorized : ProtocolConstants.ErrorIds.SessionExpired,
+                method == "apikey" ? "API 密钥无效或已吊销" : "会话已过期或被吊销，请重新登录",
+                cancellationToken);
+            return;
+        }
+        var userText = request.GetValueOrDefault("authUser") as string ?? string.Empty;
+        if (userText.Length > 0 && Accounts.NormalizeName(userText) != session.UserName)
+        {
+            await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
+                "API 密钥不属于该用户名", cancellationToken);
+            return;
+        }
+        await CompleteLoginAsync(frame.ReqId, session, cancellationToken);
+    }
+
+    /// <summary>邀请码入场：密码可选，成功后邀请码立即失效并签发设备令牌。</summary>
+    private async Task HandleInviteLoginAsync(
+        Frame frame,
+        Dictionary<string, object?> request,
+        CancellationToken cancellationToken)
+    {
+        var inviteCode = request.GetValueOrDefault("authCode") as string ?? string.Empty;
+        var name = request.GetValueOrDefault("authUser") as string ?? string.Empty;
+        var password = request.GetValueOrDefault("authPassword") as string ?? string.Empty;
+        if (name.Trim().Length < 2)
+        {
+            await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
+                "用户名至少 2 个字符", cancellationToken);
+            return;
+        }
+        var role = _accounts.RedeemInvite(inviteCode);
+        if (role is null)
+        {
+            await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.InviteInvalid,
+                "邀请码无效、已过期或已被使用", cancellationToken);
+            return;
+        }
+        var normalized = Accounts.NormalizeName(name);
+        var user = _accounts.FindByName(normalized);
+        if (user is null)
+        {
+            user = _accounts.CreateUser(normalized, password.Length > 0 ? password : null,
+                role: role, displayName: name);
+        }
+        else if (password.Length > 0 && user.PasswordHash is null)
+        {
+            _accounts.SetPassword(user.Id, password);
+            user = _accounts.FindById(user.Id)!;
+        }
+        await CompleteLoginAsync(frame.ReqId, IssueSessionFor(user, request), cancellationToken);
+    }
+
+    private AccountSession IssueSessionFor(AccountUser user, Dictionary<string, object?> request) =>
+        _accounts.IssueSession(
+            user,
+            Ids.New("tok"),
+            deviceId: request.GetValueOrDefault("deviceId") as string ?? Ids.New("dev"),
+            deviceName: request.GetValueOrDefault("deviceName") as string ?? "web",
+            platform: request.GetValueOrDefault("platform") as string ?? "unknown",
+            clientName: request.GetValueOrDefault("clientName") as string ?? "oceditor",
+            clientVersion: request.GetValueOrDefault("clientVersion") as string ?? string.Empty);
+
+    private async Task CompleteLoginAsync(uint reqId, AccountSession session, CancellationToken cancellationToken)
+    {
         _authenticated = true;
-        await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
+        _session = session;
+        _authFailures = 0;
+        await SendResultAsync(reqId, new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["ok"] = true,
-            ["required"] = true
+            ["method"] = "account",
+            ["userId"] = session.UserId,
+            ["username"] = session.UserName,
+            ["displayName"] = session.DisplayName,
+            ["role"] = session.Role,
+            ["sessionToken"] = session.Token,
+            ["sessionExpiresAt"] = session.ExpiresAt
         }, cancellationToken);
     }
 
-    private static string DeriveProof(string token, byte[] salt, int iterations)
+    private async Task FailAuthAsync(uint reqId, int errorId, string message, CancellationToken cancellationToken)
     {
-        var derived = Rfc2898DeriveBytes.Pbkdf2(
-            Encoding.UTF8.GetBytes(token),
-            salt,
-            iterations,
-            HashAlgorithmName.SHA256,
-            AuthProofBytes);
-        return Convert.ToHexString(derived).ToLowerInvariant();
+        _authFailures += 1;
+        await SendErrorAsync(reqId, (ushort)errorId, message, null, cancellationToken);
+        if (_authFailures >= MaxAuthFailures)
+        {
+            await CloseAsync(ProtocolConstants.CloseCodes.Unauthorized, "登录尝试过于频繁", "rate_limited");
+            throw new ProtocolException("登录尝试过于频繁", "rate_limited");
+        }
     }
 
     private async Task HandleRequestAsync(Frame frame, CancellationToken cancellationToken)
@@ -513,9 +843,35 @@ internal sealed class Session
         var request = JsonValues.Normalize(Cbor.Decode(frame.Payload)) as Dictionary<string, object?>
                       ?? new Dictionary<string, object?>(StringComparer.Ordinal);
 
-        if (frame.OpId == ProtocolConstants.OpIds.AuthProof)
+        if (frame.OpId == ProtocolConstants.OpIds.AuthLogin)
         {
-            await HandleAuthProofAsync(frame, cancellationToken);
+            await HandleAuthLoginAsync(frame, cancellationToken);
+            return;
+        }
+        if (frame.OpId == ProtocolConstants.OpIds.AuthBootstrap)
+        {
+            await HandleBootstrapAsync(frame, cancellationToken);
+            return;
+        }
+        if (frame.OpId == ProtocolConstants.OpIds.AuthWhoami)
+        {
+            await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["username"] = _session?.UserName ?? "local",
+                ["displayName"] = _session?.DisplayName ?? "本机连接（回环免鉴权）",
+                ["role"] = _session?.Role ?? "local_owner",
+                ["userId"] = _session?.UserId ?? string.Empty,
+                ["expiresAt"] = _session?.ExpiresAt ?? string.Empty
+            }, cancellationToken);
+            return;
+        }
+        if (frame.OpId == ProtocolConstants.OpIds.AuthLogout)
+        {
+            if (_session is not null) _accounts.RevokeToken(_session.TokenId);
+            await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["ok"] = true
+            }, cancellationToken);
             return;
         }
 
@@ -1141,11 +1497,11 @@ internal sealed class Session
     private Task SendAsync(Frame frame, CancellationToken cancellationToken)
         => _socket.SendAsync(FrameCodec.Encode(frame), WebSocketMessageType.Binary, true, cancellationToken);
 
-    private async Task CloseAsync(ushort code, string reason)
+    private async Task CloseAsync(ushort code, string reason, string? codeName = null)
     {
         // .NET 的 WebSocketCloseStatus 不允许自定义关闭码，因此先发 BYE 帧携带合同码，
         // 再用 1008 关闭；客户端应以 BYE.closeCode 为准。
-        var name = code switch
+        var name = codeName ?? code switch
         {
             4401 => "unauthorized",
             4403 => "forbidden_origin",

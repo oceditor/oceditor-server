@@ -58,6 +58,9 @@ public sealed class Store : IDisposable
     public string DataDir => _db.DataDir;
     public string AssetsDir => _db.AssetsDir;
 
+    /// <summary>账号与会话直接复用同一个连接，避免多连接写锁竞争。</summary>
+    internal Database Db => _db;
+
     // ---------------------------------------------------------------- backups
 
     /// <summary>生成数据库一致性快照（VACUUM INTO），供备份管理器使用。</summary>

@@ -5,7 +5,7 @@ namespace OcEditor.Server;
 /// <summary>SQLite 结构，必须与 packages/oceditor-server/src/db/schema.ts 逐字一致（schema v3）。</summary>
 public static class DatabaseSchema
 {
-    public const int Version = 3;
+    public const int Version = 4;
 
     public const string Sql = """
         PRAGMA journal_mode = WAL;
@@ -112,6 +112,50 @@ public static class DatabaseSchema
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL
         );
+
+        -- 账号：用户名唯一，密码只存 PBKDF2 派生值与每用户随机盐
+        CREATE TABLE IF NOT EXISTS users (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL UNIQUE,
+          display_name TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'member',
+          password_hash BLOB,
+          password_salt BLOB,
+          password_algo TEXT NOT NULL DEFAULT 'pbkdf2-sha256-210k',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          disabled_at TEXT
+        );
+
+        -- 令牌：会话令牌与 API 密钥共用一张表，只存其摘要
+        CREATE TABLE IF NOT EXISTS tokens (
+          id TEXT PRIMARY KEY,
+          -- 邀请码没有归属用户，因此允许 NULL
+          user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL,
+          token_hash BLOB NOT NULL,
+          salt BLOB NOT NULL,
+          label TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          last_used_at TEXT,
+          expires_at TEXT,
+          revoked_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_tokens_user ON tokens(user_id, revoked_at);
+
+        -- 设备：记录签发来源，便于吊销与排查
+        CREATE TABLE IF NOT EXISTS devices (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          name TEXT NOT NULL DEFAULT '',
+          platform TEXT NOT NULL DEFAULT '',
+          client_name TEXT NOT NULL DEFAULT '',
+          client_ver TEXT NOT NULL DEFAULT '',
+          first_seen TEXT NOT NULL,
+          last_seen TEXT NOT NULL,
+          revoked_at TEXT
+        );
         """;
 }
 
@@ -141,7 +185,12 @@ public sealed class Database : IDisposable
         _connection = new Microsoft.Data.Sqlite.SqliteConnection(builder.ToString());
         _connection.Open();
         Execute(DatabaseSchema.Sql);
-        Execute($"PRAGMA user_version = {DatabaseSchema.Version};");
+        // 只在升级后写版本号，避免每次启动都改文件（幂等）
+        var applied = Convert.ToInt64(Scalar("PRAGMA user_version;") ?? 0L);
+        if (applied != DatabaseSchema.Version)
+        {
+            Execute($"PRAGMA user_version = {DatabaseSchema.Version};");
+        }
     }
 
     public string DataDir { get; }
