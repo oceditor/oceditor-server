@@ -18,7 +18,6 @@ public sealed class ServerConfig
     public string? Token { get; private init; }
     public string? ServeWebui { get; private init; }
     public bool ShowHelp { get; private init; }
-    public IReadOnlyList<string> AllowOrigins { get; private init; } = Array.Empty<string>();
     public bool BackupEnabled { get; private init; } = true;
     public string? BackupDir { get; private init; }
     public double BackupIntervalHours { get; private init; } = 24;
@@ -41,7 +40,6 @@ public sealed class ServerConfig
           --data-dir <path>    数据目录
           --token <secret>     连接令牌；非回环 host 必填
           --serve-webui <dir>  托管 webui 静态站点（SPA 回退）
-          --allow-origin <o>   追加允许的 Origin（可多次）
           --no-backup          关闭定时备份
           --backup-dir <path>  备份目录（默认 <data-dir>/backups）
           --backup-interval-hours <n>  定时备份间隔小时（默认 24，正数）
@@ -56,7 +54,6 @@ public sealed class ServerConfig
         var dataDir = DefaultDataDir();
         string? token = null;
         string? serveWebui = null;
-        var allowOrigins = new List<string>();
         var help = false;
         var backupEnabled = true;
         string? backupDir = null;
@@ -74,7 +71,6 @@ public sealed class ServerConfig
                 case "--data-dir": dataDir = Next(); break;
                 case "--token": token = Next(); break;
                 case "--serve-webui": serveWebui = Next(); break;
-                case "--allow-origin": allowOrigins.Add(Next()); break;
                 case "--no-backup": backupEnabled = false; break;
                 case "--backup-dir": backupDir = Next(); break;
                 case "--backup-interval-hours":
@@ -113,7 +109,6 @@ public sealed class ServerConfig
             Token = token,
             ServeWebui = serveWebui is null ? null : Path.GetFullPath(serveWebui),
             ShowHelp = help,
-            AllowOrigins = allowOrigins,
             BackupEnabled = backupEnabled,
             BackupDir = backupDir is null ? null : Path.GetFullPath(backupDir),
             BackupIntervalHours = backupIntervalHours,
@@ -235,24 +230,9 @@ internal sealed class RpcEndpoint
             await context.Response.WriteAsync("需要子协议 oceditor-v2");
             return;
         }
-        if (!OriginAllowed(context.Request.Headers.Origin.ToString(), config.AllowOrigins))
-        {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            return;
-        }
-
         using var socket = await context.WebSockets.AcceptWebSocketAsync(ProtocolConstants.WsSubprotocolV2);
         var session = new Session(socket, store, backups, config, startedAt, epochBase);
         await session.RunAsync(context.RequestAborted);
-    }
-
-    private static bool OriginAllowed(string origin, IReadOnlyList<string> allowOrigins)
-    {
-        if (string.IsNullOrEmpty(origin)) return true;
-        if (allowOrigins.Contains(origin, StringComparer.OrdinalIgnoreCase)) return true;
-        if (origin == "app://oceditor") return true;
-        return Uri.TryCreate(origin, UriKind.Absolute, out var uri) &&
-               (uri.Host == "localhost" || uri.Host == "127.0.0.1" || uri.Host == "::1");
     }
 }
 
