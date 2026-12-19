@@ -227,6 +227,8 @@ internal sealed class RpcEndpoint
         if (!context.WebSockets.WebSocketRequestedProtocols.Contains(ProtocolConstants.WsSubprotocolV2))
         {
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            // 浏览器拿不到响应体，这里额外给出可抓包的标记，便于反代/日志定位
+            context.Response.Headers["X-OCEditor-Error"] = "subprotocol_missing";
             await context.Response.WriteAsync("需要子协议 oceditor-v2");
             return;
         }
@@ -239,12 +241,20 @@ internal sealed class RpcEndpoint
 internal sealed class Session
 {
     private const int MaxMessageBytes = 1024 * 1024;
+    /// <summary>PBKDF2 迭代次数：登录一次算一次，够用又不至于让重连卡顿。</summary>
+    private const int AuthIterations = 120000;
+    private const int AuthSaltBytes = 32;
+    private const int AuthProofBytes = 32;
+    /// <summary>挑战模式名，与客户端 transportSecurity 中的白名单一致。</summary>
+    private const string AuthMode = "pbkdf2-sha256";
     private readonly WebSocket _socket;
     private readonly Store _store;
     private readonly BackupManager _backups;
     private readonly ServerConfig _config;
     private readonly DateTimeOffset _startedAt;
     private readonly uint _connEpoch;
+    /// <summary>每条连接独立的盐；token 为空时不生成。</summary>
+    private readonly byte[]? _authSalt;
     private bool _authenticated;
 
     public Session(
@@ -261,6 +271,9 @@ internal sealed class Session
         _config = config;
         _startedAt = startedAt;
         _connEpoch = epochBase + (uint)RandomNumberGenerator.GetInt32(1, 1000);
+        _authSalt = string.IsNullOrEmpty(config.Token)
+            ? null
+            : RandomNumberGenerator.GetBytes(AuthSaltBytes);
     }
 
     public async Task RunAsync(CancellationToken cancellationToken)
@@ -334,7 +347,9 @@ internal sealed class Session
                 await CloseAsync(ProtocolConstants.CloseCodes.ServerShutdown, "bye");
                 return false;
             case ProtocolConstants.FrameTypes.Req:
-                if (!_authenticated) throw new ProtocolException("未认证", "unauthorized");
+                // 未认证时只放行 auth.proof，其他 op 一律按未认证处理
+                if (!_authenticated && frame.OpId != ProtocolConstants.OpIds.AuthProof)
+                    throw new ProtocolException("未认证", "unauthorized");
                 await HandleRequestAsync(frame, cancellationToken);
                 return true;
             case ProtocolConstants.FrameTypes.Stream:
@@ -353,16 +368,39 @@ internal sealed class Session
             throw new ProtocolException("HELLO 载荷必须是 CBOR map");
         }
 
-        if (!string.IsNullOrEmpty(_config.Token))
+        // 协议版本必须与本地主版本有交集；没有交集按 4400 拒绝（客户端据此提示升级）
+        if (hello.GetValueOrDefault("versions") is List<object?> versions &&
+            versions.Count > 0 &&
+            !versions.Any(IsMajorVersion))
         {
+            var offered = string.Join(",", versions.Select(item => item?.ToString()));
+            await CloseAsync(
+                ProtocolConstants.CloseCodes.ProtocolError,
+                $"协议版本不兼容：服务端支持 {ProtocolConstants.Major}，客户端提供 {offered}");
+            return;
+        }
+
+        var expectedToken = _config.Token;
+        var tokenConfigured = !string.IsNullOrEmpty(expectedToken);
+        if (tokenConfigured)
+        {
+            // 旧客户端仍可能在 HELLO 里带 token：这是兼容路径，命中即认证通过。
+            // 新客户端不带 token，等信息在 HELLO_ACK.auth 里下发后再用 auth.proof 认证。
             var provided = hello.TryGetValue("token", out var value) ? value as string ?? string.Empty : string.Empty;
-            if (!ConstantTimeEquals(provided, _config.Token))
+            if (provided.Length > 0)
             {
-                await CloseAsync(ProtocolConstants.CloseCodes.Unauthorized, "token 无效");
-                throw new ProtocolException("token 无效", "unauthorized");
+                if (!ConstantTimeEquals(provided, expectedToken!))
+                {
+                    await CloseAsync(ProtocolConstants.CloseCodes.Unauthorized, "token 无效");
+                    throw new ProtocolException("token 无效", "unauthorized");
+                }
+                _authenticated = true;
             }
         }
-        _authenticated = true;
+        else
+        {
+            _authenticated = true;
+        }
 
         var server = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -385,7 +423,17 @@ internal sealed class Session
             ["schemaHash"] = DatabaseSchema.Version.ToString(),
             ["server"] = server,
             ["modOps"] = new List<object?>(),
-            ["caps"] = 0
+            ["caps"] = 0,
+            ["auth"] = tokenConfigured
+                ? new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["mode"] = AuthMode,
+                    ["salt"] = Convert.ToBase64String(_authSalt!),
+                    ["iterations"] = (long)AuthIterations,
+                    ["digest"] = "sha256",
+                    ["required"] = !_authenticated
+                }
+                : new Dictionary<string, object?>(StringComparer.Ordinal) { ["required"] = false }
         };
 
         await SendAsync(new Frame
@@ -396,10 +444,80 @@ internal sealed class Session
         }, cancellationToken);
     }
 
+    /// <summary>版本项可能被 CBOR 解码成 long / ulong / int，统一比较。</summary>
+    private static bool IsMajorVersion(object? item) => item switch
+    {
+        long value => value == ProtocolConstants.Major,
+        ulong value => value == (ulong)ProtocolConstants.Major,
+        int value => value == ProtocolConstants.Major,
+        _ => false
+    };
+
+    /// <summary>
+    /// 校验 auth.proof：客户端用本连接下发的盐 + PBKDF2 口令派生值，
+    /// 服务端按同一参数重算并常量时间比较。口令本身从不上线路。
+    /// </summary>
+    private async Task HandleAuthProofAsync(Frame frame, CancellationToken cancellationToken)
+    {
+        var request = JsonValues.Normalize(Cbor.Decode(frame.Payload)) as Dictionary<string, object?>
+                      ?? new Dictionary<string, object?>(StringComparer.Ordinal);
+
+        if (string.IsNullOrEmpty(_config.Token))
+        {
+            _authenticated = true;
+            await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["ok"] = true,
+                ["required"] = false
+            }, cancellationToken);
+            return;
+        }
+
+        var mode = request.GetValueOrDefault("authMode") as string ?? AuthMode;
+        var proof = request.GetValueOrDefault("authProof") as string ?? string.Empty;
+        if (mode != AuthMode || proof.Length != 64)
+        {
+            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
+                $"鉴权证明格式非法：mode={mode}", null, cancellationToken);
+            return;
+        }
+
+        var expected = DeriveProof(_config.Token!, _authSalt!, AuthIterations);
+        if (!ConstantTimeEquals(proof.ToLowerInvariant(), expected))
+        {
+            await CloseAsync(ProtocolConstants.CloseCodes.Unauthorized, "token 无效");
+            throw new ProtocolException("token 无效", "unauthorized");
+        }
+
+        _authenticated = true;
+        await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["ok"] = true,
+            ["required"] = true
+        }, cancellationToken);
+    }
+
+    private static string DeriveProof(string token, byte[] salt, int iterations)
+    {
+        var derived = Rfc2898DeriveBytes.Pbkdf2(
+            Encoding.UTF8.GetBytes(token),
+            salt,
+            iterations,
+            HashAlgorithmName.SHA256,
+            AuthProofBytes);
+        return Convert.ToHexString(derived).ToLowerInvariant();
+    }
+
     private async Task HandleRequestAsync(Frame frame, CancellationToken cancellationToken)
     {
         var request = JsonValues.Normalize(Cbor.Decode(frame.Payload)) as Dictionary<string, object?>
                       ?? new Dictionary<string, object?>(StringComparer.Ordinal);
+
+        if (frame.OpId == ProtocolConstants.OpIds.AuthProof)
+        {
+            await HandleAuthProofAsync(frame, cancellationToken);
+            return;
+        }
 
         if (frame.OpId is ProtocolConstants.OpIds.AssetsUpload or ProtocolConstants.OpIds.ImportUpload)
         {
@@ -1032,7 +1150,7 @@ internal sealed class Session
             4401 => "unauthorized",
             4403 => "forbidden_origin",
             4408 => "idle_timeout",
-            4400 => "invalid_frame",
+            4400 => "protocol_error",
             4409 => "server_shutdown",
             _ => "server_shutdown"
         };
