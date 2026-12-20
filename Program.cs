@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
@@ -29,6 +30,18 @@ public sealed class ServerConfig
     public string? BackupDir { get; private init; }
     public double BackupIntervalHours { get; private init; } = 24;
     public int BackupRetain { get; private init; } = 7;
+    /// <summary>服务端直接提供 TLS 时使用的证书（PFX/P12 或 PEM/CRT）。</summary>
+    public string? TlsCertPath { get; private init; }
+    /// <summary>PEM/CRT 证书对应的私钥文件。</summary>
+    public string? TlsKeyPath { get; private init; }
+    public string? TlsCertPassword { get; private init; }
+    /// <summary>生成自签证书到指定目录后退出（安装程序使用）。</summary>
+    public string? TlsGenerateDir { get; private init; }
+    /// <summary>自签证书的额外主机名 / IP，逗号分隔。</summary>
+    public string? TlsGenerateHosts { get; private init; }
+    public int TlsGenerateDays { get; private init; } = 3650;
+    /// <summary>只创建或重置管理员账号，不启动监听（安装程序使用）。</summary>
+    public bool AdminOnly { get; private init; }
 
     public const string Version = "0.3.0";
     public const int ApiVersion = 2;
@@ -45,10 +58,17 @@ public sealed class ServerConfig
           --host <addr>        默认 127.0.0.1
           --port <n>           默认 4318，0 表示随机端口
           --data-dir <path>    数据目录
-          --allow-insecure     允许非回环监听且不套 TLS 反向代理（有明文风险，仅限受信内网）
+          --allow-insecure     允许非回环监听且不套 TLS（有明文风险，仅限受信内网；与 --tls-cert 互斥）
+          --tls-cert <path>    服务器证书：.pfx/.p12，或 .pem/.crt（需同时给 --tls-key）
+          --tls-key <path>     PEM/CRT 证书的私钥文件
+          --tls-cert-password <pwd>  PFX 证书密码（可空；会出现在进程参数里）
+          --tls-generate <dir> 生成自签证书与私钥后退出（安装程序使用）
+          --tls-generate-host <list>  自签证书附加的主机名 / IP，逗号分隔
+          --tls-generate-days <n>     自签证书有效期天数（默认 3650）
           --new-invite <role>  签发一次性邀请码并退出（role: server_admin / project_admin / member / viewer）
           --admin-user <name>  可选：脚本化部署时直接创建（或重置）管理员
           --admin-password <pwd>  与 --admin-user 同用；会出现在进程参数里
+          --admin-only         只应用管理员账号后退出（安装程序使用）
           --serve-webui <dir>  托管 webui 静态站点（SPA 回退）
           --no-backup          关闭定时备份
           --backup-dir <path>  备份目录（默认 <data-dir>/backups）
@@ -66,8 +86,9 @@ public sealed class ServerConfig
           同时仍会打印一次性引导码（30 分钟有效、用后失效，仅本机回环可用），
           可任选其一：直接用上面的管理员账号登录，或用引导码新建自己的管理员账号。
 
-        非回环访问必须走 TLS（wss）：把 oceditor-server 放在 nginx / frp 等反向代理后面终止 TLS，
-        或用 `--allow-insecure` 显式接受明文风险（不推荐，口令与内容都会被旁听）。
+        非回环访问建议启用 TLS：直接用 --tls-cert/--tls-key 让服务端提供 wss，
+        或把 oceditor-server 放在 nginx / frp 等反向代理后面终止 TLS。
+        只有受信内网临时调试才用 `--allow-insecure` 显式接受明文风险。
         共享 --token 已彻底移除；旧配置会被提示迁移，不会被静默忽略。
         """;
 
@@ -87,6 +108,13 @@ public sealed class ServerConfig
         string? backupDir = null;
         var backupIntervalHours = 24d;
         var backupRetain = 7;
+        string? tlsCert = null;
+        string? tlsKey = null;
+        string? tlsPassword = null;
+        string? tlsGenerateDir = null;
+        string? tlsGenerateHosts = null;
+        var tlsGenerateDays = 3650;
+        var adminOnly = false;
 
         for (var index = 0; index < args.Length; index++)
         {
@@ -101,6 +129,19 @@ public sealed class ServerConfig
                 case "--new-invite": newInvite = Next(); break;
                 case "--admin-user": adminUser = Next(); break;
                 case "--admin-password": adminPassword = Next(); break;
+                case "--admin-only": adminOnly = true; break;
+                case "--tls-cert": tlsCert = Next(); break;
+                case "--tls-key": tlsKey = Next(); break;
+                case "--tls-cert-password": tlsPassword = Next(); break;
+                case "--tls-generate": tlsGenerateDir = Next(); break;
+                case "--tls-generate-host": tlsGenerateHosts = Next(); break;
+                case "--tls-generate-days":
+                {
+                    var value = int.Parse(Next());
+                    if (value < 1 || value > 36500) throw new ArgumentException("--tls-generate-days 必须在 1..36500");
+                    tlsGenerateDays = value;
+                    break;
+                }
                 case "--token":
                     throw new ArgumentException(
                         "--token 已被移除：共享令牌无法区分用户。请改用首启引导码创建账号，或用 --new-invite 签发邀请码");
@@ -133,18 +174,64 @@ public sealed class ServerConfig
         {
             throw new ArgumentException("--serve-webui 目录缺少 index.html");
         }
+        if (tlsCert is not null && tlsGenerateDir is not null)
+        {
+            throw new ArgumentException("--tls-cert 与 --tls-generate 不能同时使用");
+        }
+        if (tlsCert is not null)
+        {
+            if (!File.Exists(Path.GetFullPath(tlsCert)))
+            {
+                throw new ArgumentException($"--tls-cert 文件不存在：{tlsCert}");
+            }
+            var extension = Path.GetExtension(tlsCert).ToLowerInvariant();
+            var pkcs12 = extension is ".pfx" or ".p12";
+            if (pkcs12 && tlsKey is not null)
+            {
+                throw new ArgumentException("PFX/P12 证书已包含私钥，不能再指定 --tls-key");
+            }
+            if (!pkcs12 && tlsKey is null)
+            {
+                throw new ArgumentException("PEM/CRT 证书需要同时用 --tls-key 指定私钥文件");
+            }
+            if (tlsKey is not null && !File.Exists(Path.GetFullPath(tlsKey)))
+            {
+                throw new ArgumentException($"--tls-key 文件不存在：{tlsKey}");
+            }
+            if (tlsKey is not null && tlsPassword is not null)
+            {
+                throw new ArgumentException("PEM/CRT 证书不使用密码，请移除 --tls-cert-password");
+            }
+        }
+        else if (tlsKey is not null || tlsPassword is not null)
+        {
+            throw new ArgumentException("--tls-key / --tls-cert-password 必须与 --tls-cert 同用");
+        }
+        if (tlsCert is not null && allowInsecure)
+        {
+            throw new ArgumentException("已配置 --tls-cert 时不需要 --allow-insecure：TLS 已提供加密");
+        }
+        if (tlsGenerateDir is not null && string.IsNullOrWhiteSpace(tlsGenerateDir))
+        {
+            throw new ArgumentException("--tls-generate 目录不能为空");
+        }
         var loopback = host is "127.0.0.1" or "localhost" or "::1";
-        if (!loopback && !allowInsecure && string.IsNullOrEmpty(serveWebui))
+        if (!loopback && !allowInsecure && tlsCert is null && string.IsNullOrEmpty(serveWebui))
         {
             throw new ArgumentException(
-                $"host={host} 不是回环地址：服务端本身不提供 TLS，请置于反向代理后使用 wss://，" +
-                "或加 --allow-insecure 明确接受明文风险");
+                $"host={host} 不是回环地址：请用 --tls-cert/--tls-key 启用 TLS，" +
+                "或置于反向代理后使用 wss://，或加 --allow-insecure 明确接受明文风险");
         }
-        if (!loopback && allowInsecure)
+        if (!loopback && tlsCert is not null)
+        {
+            Console.Error.WriteLine(
+                "[net] 已启用 TLS：对外请使用 wss://，并确认客户端信任该证书（自签证书需在客户端手动信任）。");
+        }
+        else if (!loopback && allowInsecure)
         {
             Console.Error.WriteLine(
                 "[net] 警告：已用 --allow-insecure 放行非回环明文监听。口令派生证明、会话令牌与工程内容都可能被旁听，" +
-                "仅限受信内网临时使用。推荐做法：用 nginx / Caddy 终止 TLS 后反代到 127.0.0.1，或用 frp 把端口转发到本机回环。");
+                "仅限受信内网临时使用。推荐做法：用 --tls-cert/--tls-key 启用 TLS，或用 nginx / Caddy 终止 TLS 后反代到 127.0.0.1。");
         }
         else if (!loopback)
         {
@@ -160,6 +247,10 @@ public sealed class ServerConfig
         {
             throw new ArgumentException("--admin-password 至少 8 位");
         }
+        if (adminOnly && string.IsNullOrEmpty(adminUser))
+        {
+            throw new ArgumentException("--admin-only 需要同时提供 --admin-user 与 --admin-password");
+        }
         if (newInvite is not null && newInvite is not ("server_admin" or "project_admin" or "member" or "viewer"))
         {
             throw new ArgumentException("--new-invite 的角色必须是 server_admin / project_admin / member / viewer");
@@ -174,13 +265,20 @@ public sealed class ServerConfig
             NewInviteRole = newInvite,
             AdminUser = adminUser,
             AdminPassword = adminPassword,
+            AdminOnly = adminOnly,
             ServeWebui = serveWebui is null ? null : Path.GetFullPath(serveWebui),
             ShowHelp = help,
             Debug = debug,
             BackupEnabled = backupEnabled,
             BackupDir = backupDir is null ? null : Path.GetFullPath(backupDir),
             BackupIntervalHours = backupIntervalHours,
-            BackupRetain = backupRetain
+            BackupRetain = backupRetain,
+            TlsCertPath = tlsCert is null ? null : Path.GetFullPath(tlsCert),
+            TlsKeyPath = tlsKey is null ? null : Path.GetFullPath(tlsKey),
+            TlsCertPassword = tlsPassword,
+            TlsGenerateDir = tlsGenerateDir is null ? null : Path.GetFullPath(tlsGenerateDir),
+            TlsGenerateHosts = tlsGenerateHosts,
+            TlsGenerateDays = tlsGenerateDays
         };
     }
 }
@@ -204,6 +302,33 @@ internal static class Program
             Console.WriteLine(ServerConfig.Usage);
             return 0;
         }
+        if (config.TlsGenerateDir is not null)
+        {
+            try
+            {
+                TlsCertificateFactory.Generate(config, Console.WriteLine);
+                return 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine($"证书生成失败：{error.Message}");
+                return 2;
+            }
+        }
+
+        X509Certificate2? tlsCertificate = null;
+        if (config.TlsCertPath is not null)
+        {
+            try
+            {
+                tlsCertificate = TlsCertificateFactory.Load(config);
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine($"证书加载失败：{error.Message}");
+                return 2;
+            }
+        }
 
         using var store = new Store(config.DataDir);
         var accounts = new Accounts(store.Db);
@@ -215,6 +340,11 @@ internal static class Program
             return 0;
         }
         BootstrapAccounts(config, accounts);
+        if (config.AdminOnly)
+        {
+            Console.WriteLine("[auth] 管理员账号已就绪，退出。");
+            return 0;
+        }
         using var backups = new BackupManager(
             store,
             config.BackupEnabled,
@@ -238,7 +368,10 @@ internal static class Program
         builder.WebHost.ConfigureKestrel(options =>
         {
             var address = config.Host is "localhost" ? IPAddress.Loopback : IPAddress.Parse(config.Host);
-            options.Listen(address, config.Port);
+            options.Listen(address, config.Port, listen =>
+            {
+                if (tlsCertificate is not null) listen.UseHttps(tlsCertificate);
+            });
             options.Limits.MaxRequestBodySize = null;
         });
 
@@ -269,6 +402,7 @@ internal static class Program
                 ["dataDir"] = config.DataDir,
                 ["version"] = ServerConfig.Version,
                 ["wsPath"] = ProtocolConstants.WsPathV2,
+                ["tls"] = tlsCertificate is not null,
                 ["auth"] = accounts.UserCount() > 0 ? "accounts" : "bootstrap"
             };
             Console.WriteLine($"OCEDITOR_READY {JsonSerializer.Serialize(ready)}");
@@ -379,11 +513,18 @@ internal static class Program
     {
         var host = config.Host is "localhost" ? "127.0.0.1" : config.Host;
         var backupDir = config.BackupDir ?? Path.Combine(config.DataDir, "backups");
+        var tls = config.TlsCertPath is not null;
+        var scheme = tls ? "https" : "http";
+        var wsScheme = tls ? "wss" : "ws";
         Console.WriteLine();
         Console.WriteLine($"oceditor-server {ServerConfig.Version} 已启动");
-        Console.WriteLine($"  监听地址：http://{host}:{boundPort}");
-        Console.WriteLine($"  WebSocket：{ProtocolConstants.WsPathV2}（子协议 {ProtocolConstants.WsSubprotocolV2}）");
+        Console.WriteLine($"  监听地址：{scheme}://{host}:{boundPort}");
+        Console.WriteLine($"  WebSocket：{wsScheme}://{host}:{boundPort}{ProtocolConstants.WsPathV2}（子协议 {ProtocolConstants.WsSubprotocolV2}）");
         Console.WriteLine($"  数据目录：{config.DataDir}");
+        if (tls)
+        {
+            Console.WriteLine($"  TLS：已启用（{Path.GetFileName(config.TlsCertPath!)}）");
+        }
         Console.WriteLine($"  鉴权模式：{(accounts.UserCount() > 0 ? "已有账号（密码 / API 密钥 / 邀请码），本机回环免鉴权" : "空库（可用一次性引导码创建账号）")}");
         Console.WriteLine(config.BackupEnabled
             ? $"  定时备份：每 {config.BackupIntervalHours:0.##} 小时，保留 {config.BackupRetain} 份 → {backupDir}"
