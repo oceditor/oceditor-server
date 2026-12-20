@@ -140,11 +140,11 @@ begin
   end;
 
   if Lan then
-    ServiceArgs := '--host 0.0.0.0 --port 4318 --data-dir "' + DataDir + '"'
+    ServiceArgs := '--host 0.0.0.0 --port 4318 --data-dir ' + DataDir
   else
-    ServiceArgs := '--host 127.0.0.1 --port 4318 --data-dir "' + DataDir + '"';
+    ServiceArgs := '--host 127.0.0.1 --port 4318 --data-dir ' + DataDir;
   if UseTls then
-    ServiceArgs := ServiceArgs + ' --tls-cert "' + CertPath + '" --tls-key "' + KeyPath + '"'
+    ServiceArgs := ServiceArgs + ' --tls-cert ' + CertPath + ' --tls-key ' + KeyPath
   else if Lan then
     ServiceArgs := ServiceArgs + ' --allow-insecure';
 
