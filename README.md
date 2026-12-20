@@ -1,0 +1,160 @@
+# OCEditor Server
+
+OCEditor Server 是 OCEditor 的 .NET 8 服务端，为 Windows、Android 和 Web 工作台提供账号鉴权后的项目同步、资源存储及服务管理能力。
+
+相关仓库：
+
+- [oceditor-core](https://github.com/oceditor/oceditor-core)：OCEditor v2 协议、领域模型和共享协议库
+- [oceditor-client](https://github.com/oceditor/oceditor-client)：Windows、Android 与共享工作台客户端
+
+## 简介
+
+服务端通过 `/ws/v2` WebSocket 和 `oceditor-v2` 子协议承载 OCEditor v2 的二进制请求、事件与流。数据保存在可配置的数据目录中：工程元数据、账号和会话位于 SQLite 数据库，资产按 SHA-256 去重后保存到 `assets/`。
+
+主要能力：
+
+- 用户、密码、API 密钥、设备、会话、邀请码和一次性本机引导码；
+- 内置角色、自定义角色、权限标识和管理 RPC，所有连接均须通过真实账号鉴权；
+- 多工程读写、版本与同步、资产上传下载、工程导入导出；
+- 直接 TLS（`wss://`）、PFX/P12 或 PEM/CRT 证书、本机明文调试；
+- 每 24 小时自动备份、默认保留 7 份，也可通过命令调整或关闭；
+- 本机交互式管理控制台、维护检查与修复；
+- 可选托管包含 `index.html` 的 WebUI 静态站点；
+- Windows 服务和 Inno Setup 安装包构建支持。
+
+## 安装
+
+### 从源码运行
+
+需要 .NET 8 SDK。工程允许向前滚动到更高的主版本运行时，但目标框架仍为 `net8.0`。
+
+服务端项目引用位于相邻目录的 `oceditor-core`。请保持如下布局：
+
+```text
+父目录/
+├─ oceditor-core/
+└─ oceditor-server/
+```
+
+检出并构建：
+
+```powershell
+git clone https://github.com/oceditor/oceditor-core.git
+git clone https://github.com/oceditor/oceditor-server.git
+cd .\oceditor-server
+dotnet restore
+dotnet build .\OcEditor.Server.csproj -c Release
+```
+
+首次开发运行：
+
+```powershell
+dotnet run -c Release -- --host 127.0.0.1 --port 4318 --data-dir .\data
+```
+
+启动后可使用显示的本机管理控制台创建用户、签发邀请码或检查状态：
+
+```text
+oceditor> help
+oceditor> user list
+oceditor> invite create member --hours 24
+```
+
+空数据目录首次启动时，服务端还会生成管理员随机密码和短期引导码。密码只在首次启动输出一次，不写入日志，请立即保存。连接地址为 `ws://127.0.0.1:4318/ws/v2`。
+
+### 常用启动参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `--host <addr>` | 监听地址，默认 `127.0.0.1` |
+| `--port <n>` | 监听端口，默认 `4318`；`0` 表示由系统分配随机端口 |
+| `--data-dir <path>` | 数据库、资产和默认备份所在目录 |
+| `--tls-cert <path>` | PFX/P12 证书，或需要配合 `--tls-key` 使用的 PEM/CRT 证书 |
+| `--tls-key <path>` | PEM/CRT 证书私钥 |
+| `--tls-cert-password <pwd>` | PFX/P12 密码，可为空 |
+| `--allow-insecure` | 允许非回环地址上的明文监听，仅供受信网络临时调试 |
+| `--console` / `--no-console` | 强制开启或关闭本机交互式管理控制台 |
+| `--serve-webui <dir>` | 托管静态 WebUI，并启用 SPA 回退 |
+| `--backup-dir <path>` | 自定义备份目录，默认为 `<data-dir>/backups` |
+| `--backup-interval-hours <n>` | 自动备份间隔，默认 24 小时 |
+| `--backup-retain <n>` | 自动备份保留数量，默认 7 |
+| `--no-backup` | 关闭定时备份 |
+| `--new-invite <role>` | 签发一次性邀请码后退出 |
+| `--admin-user <name> --admin-password <pwd>` | 创建或重置管理员后继续启动；密码至少 8 位 |
+| `--admin-only` | 配合管理员账号参数使用，只写入账号后退出 |
+| `--debug` | 输出帧、握手及机器可读的 `OCEDITOR_READY` 诊断信息 |
+| `--help` | 显示完整帮助 |
+
+### 使用 TLS
+
+使用 PEM 证书和私钥启动：
+
+```powershell
+dotnet run -c Release -- `
+  --host 0.0.0.0 --port 4318 `
+  --data-dir .\data `
+  --tls-cert .\cert.pem --tls-key .\key.pem
+```
+
+PFX/P12 证书不需要 `--tls-key`：
+
+```powershell
+oceditor-server --host 0.0.0.0 --port 4318 --data-dir .\data `
+  --tls-cert .\server.pfx --tls-cert-password '<密码>'
+```
+
+也可以在 nginx、Caddy 或 frp 等反向代理处终止 TLS，并让服务端只监听 `127.0.0.1`。只有当客户端确实支持信任该自签证书时，才应把自签证书直接交给客户端使用。
+
+### Windows 安装包
+
+安装脚本使用 Inno Setup 生成 x64 安装程序。需要 .NET SDK 和 Inno Setup 6；`ISCC.exe` 需位于 PATH，或通过 `INNO_SETUP_ISCC` 指定。
+
+```powershell
+.\installer\build-installer.ps1
+```
+
+脚本会先执行自包含单文件发布，再生成 `oceditor-server-<版本>-win-x64.exe` 及对应的 `.sha256` 文件。脚本按父级仓库的 `packages/oceditor-server` 历史布局计算根目录；在本仓库的直接检出中，构建输出位于检出目录向上两级的 `dist/`。正式分发前请以脚本最后打印的 `Installer` 路径为准。
+
+## 常见问题
+
+### 从其他设备无法访问默认启动的服务？
+
+默认只监听 `127.0.0.1`，其他设备不可访问。需要远程访问时，应监听 `0.0.0.0` 或其他网卡地址并启用 TLS/可信反向代理。`--allow-insecure` 会明文传输登录证明、会话令牌和工程内容，只适合隔离的受信内网临时调试。
+
+### 首次启动的管理员密码丢失了怎么办？
+
+在同一数据目录上执行管理员重置，然后重新启动服务：
+
+```powershell
+oceditor-server --data-dir .\data --admin-user admin --admin-password '<至少 8 位的新密码>' --admin-only
+```
+
+若服务端能交互运行，也可以在 `oceditor>` 控制台使用 `user passwd admin`，省略 `--password` 时会生成并仅显示一次随机密码。不要把含明文密码的命令写进共享脚本或提交到版本库。
+
+### 为什么旧客户端使用 `--token` 连接失败？
+
+共享 Token 无法区分用户，已被彻底移除；传入 `--token` 会直接报错。请用账号、设备会话、API 密钥或邀请码登录。空库的本机引导码仅能通过回环连接使用，远程用户应由管理员执行 `invite create <role>` 获取一次性邀请码。
+
+### 如何签发邀请码？
+
+可以交互执行：
+
+```text
+oceditor> invite create member --hours 24
+```
+
+也可以在服务停止或维护时执行 `oceditor-server --data-dir <目录> --new-invite member`。邀请码只显示一次、一次使用后失效；角色必须是已经存在的角色 key。
+
+### 数据放在哪里？如何备份或恢复？
+
+显式指定 `--data-dir` 后，`oceditor.db`、`assets/` 和默认的 `backups/` 都位于该目录。默认每隔 24 小时创建一次备份并保留 7 份，可用 `--backup-dir`、`--backup-interval-hours`、`--backup-retain` 或 `--no-backup` 调整。
+
+登录本机控制台后可运行 `backup list`、`backup create`、`backup restore <id>`。还原会覆盖当前数据库与资产，服务端会先创建 `pre-restore` 备份。复制整个数据目录进行离线备份前，仍应先停止服务以保证文件一致。
+
+### 服务启动后没有看到管理控制台？
+
+控制台仅在交互式终端中自动开启，在 Windows 服务、重定向标准输入和多数后台启动方式下会关闭。前台调试可加 `--console`；后台部署不要依赖交互控制台，应在启动前用 `--new-invite`、`--admin-user` 等方式管理账号，或在维护窗口前台运行。
+
+### 可以直接用 `--serve-webui` 提供网页吗？
+
+可以，但参数中的目录必须已经包含 `index.html`；入口不存在时服务端会拒绝启动。本仓库不包含 WebUI 构建产物，应先在客户端或独立 Web 宿主中构建静态站点，再把输出目录传给服务端。
