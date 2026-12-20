@@ -2,7 +2,7 @@
   #define MyVersion "0.3.0"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\..\..\dist\server"
+  #define SourceDir "..\dist\server"
 #endif
 
 #define AppName "OCEditor Server"
@@ -15,7 +15,7 @@ AppVersion={#MyVersion}
 AppPublisher=OCEditor
 DefaultDirName={autopf}\OCEditorServer
 DisableProgramGroupPage=yes
-OutputDir=..\..\..\dist\installer
+OutputDir=..\dist\installer
 OutputBaseFilename=oceditor-server-{#MyVersion}-win-x64
 Compression=lzma2
 SolidCompression=yes

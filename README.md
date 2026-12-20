@@ -28,27 +28,24 @@ OCEditor Server 是 OCEditor 的 .NET 8 服务端，为 Windows、Android 和 We
 
 需要 .NET 8 SDK。工程允许向前滚动到更高的主版本运行时，但目标框架仍为 `net8.0`。
 
-服务端项目引用位于相邻目录的 `oceditor-core`。请保持如下布局：
+协议库已内置于本仓库的 `shared/OcEditor.Protocol`，单独克隆本仓库即可编译，无需再检出其他仓库。
 
-```text
-父目录/
-├─ oceditor-core/
-└─ oceditor-server/
-```
-
-检出并构建：
+一键构建并发布自包含服务端（输出到 `dist/server/oceditor-server.exe`）：
 
 ```powershell
-git clone https://github.com/oceditor/oceditor-core.git
-git clone https://github.com/oceditor/oceditor-server.git
-cd .\oceditor-server
-dotnet restore
+.\build.ps1
+```
+
+需要 Windows 安装包时（需安装 Inno Setup 6，输出到 `dist/installer/`）：
+
+```powershell
+.\build.ps1 -Installer
+```
+
+也可以直接使用 .NET SDK 构建或运行：
+
+```powershell
 dotnet build .\OcEditor.Server.csproj -c Release
-```
-
-首次开发运行：
-
-```powershell
 dotnet run -c Release -- --host 127.0.0.1 --port 4318 --data-dir .\data
 ```
 
@@ -110,10 +107,12 @@ oceditor-server --host 0.0.0.0 --port 4318 --data-dir .\data `
 安装脚本使用 Inno Setup 生成 x64 安装程序。需要 .NET SDK 和 Inno Setup 6；`ISCC.exe` 需位于 PATH，或通过 `INNO_SETUP_ISCC` 指定。
 
 ```powershell
-.\installer\build-installer.ps1
+.\build.ps1 -Installer
 ```
 
-脚本会先执行自包含单文件发布，再生成 `oceditor-server-<版本>-win-x64.exe` 及对应的 `.sha256` 文件。脚本按父级仓库的 `packages/oceditor-server` 历史布局计算根目录；在本仓库的直接检出中，构建输出位于检出目录向上两级的 `dist/`。正式分发前请以脚本最后打印的 `Installer` 路径为准。
+脚本会先执行自包含单文件发布，再在仓库内 `dist/installer/` 生成 `oceditor-server-<版本>-win-x64.exe` 及对应的 `.sha256` 文件。
+
+推送 `server-v*` 标签（例如 `server-v0.3.0`）后，GitHub Actions 会自动编译并发布 Release（安装包与校验文件）；推送到 `main` 或提交 PR 时只编译并上传构建产物。也可以手动运行 `.\installer\build-installer.ps1`。
 
 ## 常见问题
 

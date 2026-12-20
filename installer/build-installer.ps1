@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $packageRoot = Split-Path -Parent $PSScriptRoot
-$repoRoot = Split-Path -Parent (Split-Path -Parent $packageRoot)
+$repoRoot = $packageRoot
 $csproj = Join-Path $packageRoot "OcEditor.Server.csproj"
 $publishDir = Join-Path $repoRoot "dist\server"
 $outputDir = Join-Path $repoRoot "dist\installer"
@@ -54,7 +54,7 @@ if ([string]::IsNullOrWhiteSpace($iscc) -or -not (Test-Path $iscc)) {
 }
 
 New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
-& $iscc "/DMyVersion=$Version" "/DSourceDir=$publishDir" $iss
+& $iscc "/O$outputDir" "/DMyVersion=$Version" "/DSourceDir=$publishDir" $iss
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE" }
 
 $installer = Join-Path $outputDir "oceditor-server-$Version-win-x64.exe"
