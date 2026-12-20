@@ -23,6 +23,8 @@ public sealed class ServerConfig
     public string? AdminPassword { get; private init; }
     public string? ServeWebui { get; private init; }
     public bool ShowHelp { get; private init; }
+    /// <summary>叠加更细的诊断输出（帧日志、握手细节、机器可读的 READY 行）。</summary>
+    public bool Debug { get; private init; }
     public bool BackupEnabled { get; private init; } = true;
     public string? BackupDir { get; private init; }
     public double BackupIntervalHours { get; private init; } = 24;
@@ -52,12 +54,17 @@ public sealed class ServerConfig
           --backup-dir <path>  备份目录（默认 <data-dir>/backups）
           --backup-interval-hours <n>  定时备份间隔小时（默认 24，正数）
           --backup-retain <n>  自动备份保留份数（默认 7，正整数）
+          --debug              叠加更细的诊断输出（帧日志、握手细节、机器可读的 OCEDITOR_READY JSON）
           --help               显示帮助
 
+        启动输出（无需任何开关）：
+          监听地址、WebSocket 路径、数据目录、版本号与当前鉴权模式默认打印。
+
         首次启动（空库）：
-          启动后终端会打印一次性引导码（30 分钟有效，用后失效）。
-          本机回环连接可免鉴权直接进入，用引导码创建首个管理员：
-            http://127.0.0.1:4318 → 连接服务器 → 方式选「引导码」
+          自动创建管理员账号，并打印用户名与随机密码（仅显示一次，请立即保存）。
+          忘记密码时用 --admin-user/--admin-password 重置，不会再回显旧密码。
+          同时仍会打印一次性引导码（30 分钟有效、用后失效，仅本机回环可用），
+          可任选其一：直接用上面的管理员账号登录，或用引导码新建自己的管理员账号。
 
         非回环访问必须走 TLS（wss）：把 oceditor-server 放在 nginx / frp 等反向代理后面终止 TLS，
         或用 `--allow-insecure` 显式接受明文风险（不推荐，口令与内容都会被旁听）。
@@ -75,6 +82,7 @@ public sealed class ServerConfig
         string? adminPassword = null;
         string? serveWebui = null;
         var help = false;
+        var debug = false;
         var backupEnabled = true;
         string? backupDir = null;
         var backupIntervalHours = 24d;
@@ -115,6 +123,7 @@ public sealed class ServerConfig
                 }
                 case "--help":
                 case "-h": help = true; break;
+                case "--debug": debug = true; break;
                 default: throw new ArgumentException($"未知参数：{current}");
             }
         }
@@ -167,6 +176,7 @@ public sealed class ServerConfig
             AdminPassword = adminPassword,
             ServeWebui = serveWebui is null ? null : Path.GetFullPath(serveWebui),
             ShowHelp = help,
+            Debug = debug,
             BackupEnabled = backupEnabled,
             BackupDir = backupDir is null ? null : Path.GetFullPath(backupDir),
             BackupIntervalHours = backupIntervalHours,
@@ -249,16 +259,21 @@ internal static class Program
 
         await app.StartAsync();
         var boundPort = ResolvePort(app, config.Port);
-        var ready = new Dictionary<string, object?>
+        PrintStartupSummary(config, boundPort, accounts);
+        if (config.Debug)
         {
-            ["port"] = boundPort,
-            ["dataDir"] = config.DataDir,
-            ["version"] = ServerConfig.Version,
-            ["wsPath"] = ProtocolConstants.WsPathV2,
-            ["auth"] = accounts.UserCount() > 0 ? "accounts" : "bootstrap"
-        };
-        Console.WriteLine($"OCEDITOR_READY {JsonSerializer.Serialize(ready)}");
-        Console.Out.Flush();
+            var ready = new Dictionary<string, object?>
+            {
+                ["port"] = boundPort,
+                ["host"] = config.Host,
+                ["dataDir"] = config.DataDir,
+                ["version"] = ServerConfig.Version,
+                ["wsPath"] = ProtocolConstants.WsPathV2,
+                ["auth"] = accounts.UserCount() > 0 ? "accounts" : "bootstrap"
+            };
+            Console.WriteLine($"OCEDITOR_READY {JsonSerializer.Serialize(ready)}");
+            Console.Out.Flush();
+        }
 
         backups.Schedule();
         await app.WaitForShutdownAsync();
@@ -268,7 +283,7 @@ internal static class Program
     /// <summary>
     /// 启动期账号引导。
     /// - `--admin-user/--admin-password`：脚本化部署的可选捷径；
-    /// - 空库：打印一次性引导码（30 分钟），本机回环连接免鉴权，用引导码创建首个管理员；
+    /// - 空库：自动创建管理员并一次性打印用户名与随机密码，同时保留一次性引导码（30 分钟）；
     /// - 其余情况照常启动，不会有「空库谁都进不来」的死局。
     /// </summary>
     private static void BootstrapAccounts(ServerConfig config, Accounts accounts)
@@ -292,12 +307,96 @@ internal static class Program
 
         if (accounts.UserCount() > 0) return;
 
+        var adminName = NewAdminName(accounts);
+        var adminPassword = NewRandomPassword();
+        accounts.CreateUser(adminName, adminPassword, role: "server_admin", displayName: adminName);
+        PrintFirstRunAdmin(config, adminName, adminPassword);
+
         var code = accounts.CreateBootstrapCode(TimeSpan.FromMinutes(30));
         Console.Error.WriteLine(
-            "[auth] 数据库里还没有任何账号，已生成一次性引导码（30 分钟内有效，用后失效）：\n" +
+            "[auth] 首次启动，另生成了一次性引导码（30 分钟内有效，用后失效，仅本机回环可用）：\n" +
             $"       BOOTSTRAP-CODE {code}\n" +
-            "       本机回环连接可免登录进入，用该引导码创建首个管理员账号；\n" +
+            "       它与上面的管理员账号二选一：\n" +
+            "       1) 直接用上面打印的用户名 / 密码登录（推荐，找回密码见上面的重置命令）；\n" +
+            "       2) 或在客户端「引导码」方式里用它新建一个你自己的管理员账号；\n" +
             "       远程使用请先执行 `oceditor-server --data-dir <dir> --new-invite server_admin` 签发邀请码。");
+        Console.Out.Flush();
+    }
+
+    private const string PasswordAlphabet = "abcdefghjkmnpqrstuvwxyz23456789";
+
+    /// <summary>生成不重复的管理员用户名（admin_xxxx）。</summary>
+    private static string NewAdminName(Accounts accounts)
+    {
+        for (var attempt = 0; attempt < 16; attempt++)
+        {
+            var candidate = $"admin_{Convert.ToHexString(RandomNumberGenerator.GetBytes(2)).ToLowerInvariant()}";
+            if (accounts.FindByName(candidate) is null) return candidate;
+        }
+        return $"admin_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
+    }
+
+    /// <summary>16 位随机密码，去掉易混淆字符，按 4 位分组便于抄写。</summary>
+    private static string NewRandomPassword()
+    {
+        var chars = new char[16];
+        for (var index = 0; index < chars.Length; index++)
+        {
+            chars[index] = PasswordAlphabet[RandomNumberGenerator.GetInt32(PasswordAlphabet.Length)];
+        }
+        var text = new string(chars);
+        return string.Join('-', Enumerable.Range(0, 4).Select(group => text.Substring(group * 4, 4)));
+    }
+
+    /// <summary>首启管理员凭据：醒目打印一次；--debug 下额外给出机器可读行供宿主展示。</summary>
+    private static void PrintFirstRunAdmin(ServerConfig config, string name, string password)
+    {
+        var rule = new string('=', 68);
+        Console.WriteLine();
+        Console.WriteLine(rule);
+        Console.WriteLine("  首次启动：已创建管理员账号（仅显示一次，请立即保存）");
+        Console.WriteLine($"    用户名：{name}");
+        Console.WriteLine($"    密码：  {password}");
+        Console.WriteLine($"  忘记密码：oceditor-server --data-dir \"{config.DataDir}\" --admin-user {name} --admin-password <新密码>");
+        Console.WriteLine("  密码只在这里显示，不会写入任何日志文件；登录后请尽快在客户端修改。");
+        Console.WriteLine(rule);
+        Console.WriteLine();
+        Console.Out.Flush();
+        if (config.Debug)
+        {
+            var payload = new Dictionary<string, object?>
+            {
+                ["user"] = name,
+                ["password"] = password
+            };
+            Console.WriteLine($"OCEDITOR_ADMIN {JsonSerializer.Serialize(payload)}");
+            Console.Out.Flush();
+        }
+    }
+
+    /// <summary>人读的启动摘要：无需任何开关，默认可见。</summary>
+    private static void PrintStartupSummary(ServerConfig config, int boundPort, Accounts accounts)
+    {
+        var host = config.Host is "localhost" ? "127.0.0.1" : config.Host;
+        var backupDir = config.BackupDir ?? Path.Combine(config.DataDir, "backups");
+        Console.WriteLine();
+        Console.WriteLine($"oceditor-server {ServerConfig.Version} 已启动");
+        Console.WriteLine($"  监听地址：http://{host}:{boundPort}");
+        Console.WriteLine($"  WebSocket：{ProtocolConstants.WsPathV2}（子协议 {ProtocolConstants.WsSubprotocolV2}）");
+        Console.WriteLine($"  数据目录：{config.DataDir}");
+        Console.WriteLine($"  鉴权模式：{(accounts.UserCount() > 0 ? "已有账号（密码 / API 密钥 / 邀请码），本机回环免鉴权" : "空库（可用一次性引导码创建账号）")}");
+        Console.WriteLine(config.BackupEnabled
+            ? $"  定时备份：每 {config.BackupIntervalHours:0.##} 小时，保留 {config.BackupRetain} 份 → {backupDir}"
+            : "  定时备份：已关闭");
+        if (config.AllowInsecure)
+        {
+            Console.WriteLine("  明文监听：已开启 --allow-insecure（仅限受信内网）");
+        }
+        Console.WriteLine(config.Debug
+            ? "  诊断：--debug 已开启（帧日志 / 握手细节）"
+            : "  提示：加 --debug 可查看帧日志、握手细节与机器可读的 READY 行");
+        Console.WriteLine();
+        Console.Out.Flush();
     }
 
     private static int ResolvePort(WebApplication app, int fallback)
@@ -336,6 +435,8 @@ internal sealed class RpcEndpoint
             return;
         }
         using var socket = await context.WebSockets.AcceptWebSocketAsync(ProtocolConstants.WsSubprotocolV2);
+        var peer = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        if (config.Debug) Console.Error.WriteLine($"[debug] 新连接 {peer}（子协议 {ProtocolConstants.WsSubprotocolV2}）");
         var session = new Session(
             socket,
             store,
@@ -346,6 +447,7 @@ internal sealed class RpcEndpoint
             epochBase,
             IsLoopbackPeer(context.Connection.RemoteIpAddress));
         await session.RunAsync(context.RequestAborted);
+        if (config.Debug) Console.Error.WriteLine($"[debug] 连接结束 {peer}");
     }
 
     /// <summary>本机回环连接免鉴权：桌面宿主与本地开发无需凭据即可使用。</summary>
@@ -428,6 +530,11 @@ internal sealed class Session
                     return;
                 }
                 var frame = FrameCodec.Decode(message);
+                if (_config.Debug)
+                {
+                    Console.Error.WriteLine(
+                        $"[debug] ← 入站帧 type={frame.Type} op={frame.OpId} req={frame.ReqId} corr={frame.CorrId} bytes={message.Length}");
+                }
                 if (!await HandleFrameAsync(frame, timeout.Token)) return;
             }
         }
@@ -591,6 +698,11 @@ internal sealed class Session
             ConnEpoch = _connEpoch,
             Payload = Cbor.EncodeStrings(ack)
         }, cancellationToken);
+        if (_config.Debug)
+        {
+            Console.Error.WriteLine(
+                $"[debug] 握手完成 connEpoch={_connEpoch} loopback={_loopback} authenticated={_authenticated} mode={AuthMode} methods={string.Join('/', methods)}");
+        }
     }
 
     /// <summary>版本项可能被 CBOR 解码成 long / ulong / int，统一比较。</summary>
@@ -1495,7 +1607,14 @@ internal sealed class Session
     }
 
     private Task SendAsync(Frame frame, CancellationToken cancellationToken)
-        => _socket.SendAsync(FrameCodec.Encode(frame), WebSocketMessageType.Binary, true, cancellationToken);
+    {
+        if (_config.Debug)
+        {
+            Console.Error.WriteLine(
+                $"[debug] → 出站帧 type={frame.Type} op={frame.OpId} req={frame.ReqId} corr={frame.CorrId} bytes={frame.Payload.Length}");
+        }
+        return _socket.SendAsync(FrameCodec.Encode(frame), WebSocketMessageType.Binary, true, cancellationToken);
+    }
 
     private async Task CloseAsync(ushort code, string reason, string? codeName = null)
     {
