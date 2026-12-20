@@ -42,6 +42,8 @@ public sealed class ServerConfig
     public int TlsGenerateDays { get; private init; } = 3650;
     /// <summary>只创建或重置管理员账号，不启动监听（安装程序使用）。</summary>
     public bool AdminOnly { get; private init; }
+    /// <summary>本机交互式管理控制台：auto（默认）| on（--console）| off（--no-console）。</summary>
+    public string ConsoleMode { get; private init; } = "auto";
 
     public const string Version = "0.3.0";
     public const int ApiVersion = 2;
@@ -65,10 +67,12 @@ public sealed class ServerConfig
           --tls-generate <dir> 生成自签证书与私钥后退出（安装程序使用）
           --tls-generate-host <list>  自签证书附加的主机名 / IP，逗号分隔
           --tls-generate-days <n>     自签证书有效期天数（默认 3650）
-          --new-invite <role>  签发一次性邀请码并退出（role: server_admin / project_admin / member / viewer）
+          --new-invite <role>  签发一次性邀请码并退出（role: 任意已存在角色 key，如 server_admin）
           --admin-user <name>  可选：脚本化部署时直接创建（或重置）管理员
           --admin-password <pwd>  与 --admin-user 同用；会出现在进程参数里
           --admin-only         只应用管理员账号后退出（安装程序使用）
+          --console            强制开启本机交互式管理控制台（stdin 被重定向时也可用）
+          --no-console         关闭本机交互式管理控制台
           --serve-webui <dir>  托管 webui 静态站点（SPA 回退）
           --no-backup          关闭定时备份
           --backup-dir <path>  备份目录（默认 <data-dir>/backups）
@@ -80,11 +84,16 @@ public sealed class ServerConfig
         启动输出（无需任何开关）：
           监听地址、WebSocket 路径、数据目录、版本号与当前鉴权模式默认打印。
 
+        鉴权说明：
+          所有连接（包括本机回环、反向代理转发）都必须通过真实账号登录，
+          不存在任何回环免鉴权或虚拟角色；回环仅决定一次性引导码是否可用。
+
         首次启动（空库）：
           自动创建管理员账号，并打印用户名与随机密码（仅显示一次，请立即保存）。
           忘记密码时用 --admin-user/--admin-password 重置，不会再回显旧密码。
           同时仍会打印一次性引导码（30 分钟有效、用后失效，仅本机回环可用），
           可任选其一：直接用上面的管理员账号登录，或用引导码新建自己的管理员账号。
+          也可在服务端本机控制台（oceditor>）执行 user list / user passwd 等管理指令。
 
         非回环访问建议启用 TLS：直接用 --tls-cert/--tls-key 让服务端提供 wss，
         或把 oceditor-server 放在 nginx / frp 等反向代理后面终止 TLS。
@@ -115,6 +124,7 @@ public sealed class ServerConfig
         string? tlsGenerateHosts = null;
         var tlsGenerateDays = 3650;
         var adminOnly = false;
+        var consoleMode = "auto";
 
         for (var index = 0; index < args.Length; index++)
         {
@@ -130,6 +140,8 @@ public sealed class ServerConfig
                 case "--admin-user": adminUser = Next(); break;
                 case "--admin-password": adminPassword = Next(); break;
                 case "--admin-only": adminOnly = true; break;
+                case "--console": consoleMode = "on"; break;
+                case "--no-console": consoleMode = "off"; break;
                 case "--tls-cert": tlsCert = Next(); break;
                 case "--tls-key": tlsKey = Next(); break;
                 case "--tls-cert-password": tlsPassword = Next(); break;
@@ -251,9 +263,9 @@ public sealed class ServerConfig
         {
             throw new ArgumentException("--admin-only 需要同时提供 --admin-user 与 --admin-password");
         }
-        if (newInvite is not null && newInvite is not ("server_admin" or "project_admin" or "member" or "viewer"))
+        if (newInvite is not null && !System.Text.RegularExpressions.Regex.IsMatch(newInvite, "^[a-z][a-z0-9_]{1,31}$"))
         {
-            throw new ArgumentException("--new-invite 的角色必须是 server_admin / project_admin / member / viewer");
+            throw new ArgumentException("--new-invite 的角色 key 需以小写字母开头，仅含小写字母、数字、下划线（2~32 位）");
         }
 
         return new ServerConfig
@@ -278,7 +290,8 @@ public sealed class ServerConfig
             TlsCertPassword = tlsPassword,
             TlsGenerateDir = tlsGenerateDir is null ? null : Path.GetFullPath(tlsGenerateDir),
             TlsGenerateHosts = tlsGenerateHosts,
-            TlsGenerateDays = tlsGenerateDays
+            TlsGenerateDays = tlsGenerateDays,
+            ConsoleMode = consoleMode
         };
     }
 }
@@ -332,8 +345,16 @@ internal static class Program
 
         using var store = new Store(config.DataDir);
         var accounts = new Accounts(store.Db);
+        var roles = new Roles(store.Db);
+        roles.EnsureSeed();
         if (!string.IsNullOrEmpty(config.NewInviteRole))
         {
+            if (!roles.RoleExists(config.NewInviteRole))
+            {
+                var candidates = string.Join(", ", roles.ListRoles().Select(role => role.GetValueOrDefault("key") as string));
+                Console.Error.WriteLine($"--new-invite 的角色不存在：{config.NewInviteRole}；可选角色：{candidates}");
+                return 2;
+            }
             var invite = accounts.IssueInvite(config.NewInviteRole);
             Console.WriteLine($"OCEDITOR_INVITE {invite.Token} role={config.NewInviteRole} expiresAt={invite.ExpiresAt}");
             Console.WriteLine("邀请码一次性有效：客户端「邀请码」方式登录后即失效。");
@@ -380,8 +401,11 @@ internal static class Program
 
         var startedAt = DateTimeOffset.UtcNow;
         var epochBase = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue);
+        var sessionRegistry = new SessionRegistry();
+        var admin = new AdminService(accounts, roles, store, backups, sessionRegistry, config, startedAt);
 
-        app.Map("/ws/v2", context => RpcEndpoint.Handle(context, store, accounts, backups, config, startedAt, epochBase));
+        app.Map("/ws/v2", context =>
+            RpcEndpoint.Handle(context, store, accounts, backups, config, startedAt, epochBase, roles, admin, sessionRegistry));
 
         if (config.ServeWebui is not null)
         {
@@ -410,6 +434,16 @@ internal static class Program
         }
 
         backups.Schedule();
+        var consoleEnabled = config.ConsoleMode switch
+        {
+            "on" => true,
+            "off" => false,
+            _ => !Console.IsInputRedirected && !WindowsServiceHelpers.IsWindowsService()
+        };
+        if (consoleEnabled)
+        {
+            _ = Task.Run(() => ServerConsole.RunAsync(admin, startedAt, app.Lifetime));
+        }
         await app.WaitForShutdownAsync();
         return 0;
     }
@@ -525,7 +559,7 @@ internal static class Program
         {
             Console.WriteLine($"  TLS：已启用（{Path.GetFileName(config.TlsCertPath!)}）");
         }
-        Console.WriteLine($"  鉴权模式：{(accounts.UserCount() > 0 ? "已有账号（密码 / API 密钥 / 邀请码），本机回环免鉴权" : "空库（可用一次性引导码创建账号）")}");
+        Console.WriteLine($"  鉴权模式：{(accounts.UserCount() > 0 ? "已有账号（密码 / API 密钥 / 邀请码），所有连接都需登录" : "空库（可用回环 + 一次性引导码或本机控制台创建账号）")}");
         Console.WriteLine(config.BackupEnabled
             ? $"  定时备份：每 {config.BackupIntervalHours:0.##} 小时，保留 {config.BackupRetain} 份 → {backupDir}"
             : "  定时备份：已关闭");
@@ -560,7 +594,10 @@ internal sealed class RpcEndpoint
         BackupManager backups,
         ServerConfig config,
         DateTimeOffset startedAt,
-        uint epochBase)
+        uint epochBase,
+        Roles roles,
+        AdminService admin,
+        SessionRegistry sessionRegistry)
     {
         if (!context.WebSockets.IsWebSocketRequest)
         {
@@ -586,12 +623,15 @@ internal sealed class RpcEndpoint
             config,
             startedAt,
             epochBase,
-            IsLoopbackPeer(context.Connection.RemoteIpAddress));
+            IsLoopbackPeer(context.Connection.RemoteIpAddress),
+            roles,
+            admin,
+            sessionRegistry);
         await session.RunAsync(context.RequestAborted);
         if (config.Debug) Console.Error.WriteLine($"[debug] 连接结束 {peer}");
     }
 
-    /// <summary>本机回环连接免鉴权：桌面宿主与本地开发无需凭据即可使用。</summary>
+    /// <summary>对端是否来自本机回环：仅决定一次性引导码入口是否可用，不参与任何鉴权或权限判定。</summary>
     private static bool IsLoopbackPeer(System.Net.IPAddress? address)
     {
         if (address is null) return false;
@@ -616,11 +656,15 @@ internal sealed class Session
     private readonly Accounts _accounts;
     private readonly BackupManager _backups;
     private readonly ServerConfig _config;
+    private readonly Roles _roles;
+    private readonly AdminService _admin;
+    private readonly SessionRegistry _registry;
+    private readonly string _connectionId;
     private readonly DateTimeOffset _startedAt;
     private readonly uint _connEpoch;
     /// <summary>每条连接独立的盐；没有任何可登录凭据时不生成。</summary>
     private readonly byte[]? _authSalt;
-    /// <summary>本机回环连接：免鉴权直接可用（桌面宿主与本地开发）。</summary>
+    /// <summary>对端来自本机回环：仅决定一次性引导码入口，不参与任何鉴权或权限判定。</summary>
     private readonly bool _loopback;
     private bool _authenticated;
     private bool _helloSeen;
@@ -628,6 +672,8 @@ internal sealed class Session
     private AccountSession? _session;
     private int _authFailures;
     private const int MaxAuthFailures = 5;
+    /// <summary>发送互斥：请求响应与注册表踢人共用，避免并发写同一个 WebSocket。</summary>
+    private readonly SemaphoreSlim _sendGate = new(1, 1);
 
     public Session(
         WebSocket socket,
@@ -637,21 +683,31 @@ internal sealed class Session
         ServerConfig config,
         DateTimeOffset startedAt,
         uint epochBase,
-        bool loopbackPeer)
+        bool loopbackPeer,
+        Roles roles,
+        AdminService admin,
+        SessionRegistry registry)
     {
         _socket = socket;
         _store = store;
         _accounts = accounts;
         _backups = backups;
         _config = config;
+        _roles = roles;
+        _admin = admin;
+        _registry = registry;
         _startedAt = startedAt;
         _connEpoch = epochBase + (uint)RandomNumberGenerator.GetInt32(1, 1000);
         _loopback = loopbackPeer;
         var hasAccounts = accounts.UserCount() > 0;
         _authSalt = hasAccounts ? RandomNumberGenerator.GetBytes(AuthSaltBytes) : null;
-        // 回环豁免：本地连接不需要任何凭据即可读写
-        _authenticated = _loopback;
+        // 回环不再免鉴权：所有连接都必须通过 auth.login 使用真实账号登录
+        _authenticated = false;
+        _connectionId = registry.Register(this);
     }
+
+    /// <summary>注册表要求踢下线：与普通响应共用发送互斥后关闭连接。</summary>
+    public Task KickAsync(ushort code, string reason, string codeName) => CloseAsync(code, reason, codeName);
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -690,6 +746,10 @@ internal sealed class Session
         catch (OperationCanceledException)
         {
             // 主动关闭
+        }
+        finally
+        {
+            _registry.Unregister(_connectionId);
         }
     }
 
@@ -800,6 +860,21 @@ internal sealed class Session
         {
             methods.Add("bootstrap");
         }
+        var authInfo = _authSalt is null
+            ? new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["required"] = true,
+                ["methods"] = methods
+            }
+            : new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["mode"] = AuthMode,
+                ["salt"] = Convert.ToBase64String(_authSalt),
+                ["iterations"] = (long)AuthIterations,
+                ["digest"] = "sha256",
+                ["required"] = true,
+                ["methods"] = methods
+            };
 
         var ack = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -815,22 +890,8 @@ internal sealed class Session
             ["modOps"] = new List<object?>(),
             // caps 位 0 = 支持账号与会话（客户端据此显示登录入口）
             ["caps"] = hasAccounts ? 1 : 0,
-            // 空库时没有连接盐可下发，但仍要告诉回环客户端可以用引导码建号
-            ["auth"] = _authSalt is null
-                ? new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["required"] = false,
-                    ["methods"] = _loopback ? new List<object?> { "bootstrap" } : new List<object?>()
-                }
-                : new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["mode"] = AuthMode,
-                    ["salt"] = Convert.ToBase64String(_authSalt),
-                    ["iterations"] = (long)AuthIterations,
-                    ["digest"] = "sha256",
-                    ["required"] = !_authenticated,
-                    ["methods"] = methods
-                }
+            // 所有连接（含回环）都要求登录；空库只能通过回环引导码或本机控制台建号
+            ["auth"] = authInfo
         };
 
         await SendAsync(new Frame
@@ -1067,6 +1128,8 @@ internal sealed class Session
         _authenticated = true;
         _session = session;
         _authFailures = 0;
+        _registry.Bind(_connectionId, session);
+        var permissions = _roles.PermissionsForRole(session.Role);
         await SendResultAsync(reqId, new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["ok"] = true,
@@ -1075,9 +1138,37 @@ internal sealed class Session
             ["username"] = session.UserName,
             ["displayName"] = session.DisplayName,
             ["role"] = session.Role,
+            ["permissions"] = permissions.Select(item => (object?)item).ToList(),
             ["sessionToken"] = session.Token,
             ["sessionExpiresAt"] = session.ExpiresAt
         }, cancellationToken);
+    }
+
+    /// <summary>从数据库重新读取当前用户与角色权限；无会话、用户不存在或已禁用都按未认证处理。</summary>
+    private AccountUser RequireCurrentUser()
+    {
+        if (_session is null)
+        {
+            throw new RpcException(ProtocolConstants.ErrorIds.Unauthorized, "未认证");
+        }
+        var user = _accounts.FindById(_session.UserId);
+        if (user is null || user.Disabled)
+        {
+            throw new RpcException(ProtocolConstants.ErrorIds.Unauthorized, "账号不存在或已被禁用");
+        }
+        return user;
+    }
+
+    private void EnsurePermission(string code)
+    {
+        var user = RequireCurrentUser();
+        var permissions = _roles.PermissionsForRole(user.Role);
+        if (!permissions.Contains(code))
+        {
+            throw new RpcException(ProtocolConstants.ErrorIds.Forbidden,
+                $"缺少权限：{code}",
+                new Dictionary<string, object?>(StringComparer.Ordinal) { ["permission"] = code });
+        }
     }
 
     private async Task FailAuthAsync(uint reqId, int errorId, string message, CancellationToken cancellationToken)
@@ -1108,12 +1199,15 @@ internal sealed class Session
         }
         if (frame.OpId == ProtocolConstants.OpIds.AuthWhoami)
         {
+            var current = RequireCurrentUser();
+            var permissions = _roles.PermissionsForRole(current.Role);
             await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
             {
-                ["username"] = _session?.UserName ?? "local",
-                ["displayName"] = _session?.DisplayName ?? "本机连接（回环免鉴权）",
-                ["role"] = _session?.Role ?? "local_owner",
-                ["userId"] = _session?.UserId ?? string.Empty,
+                ["userId"] = current.Id,
+                ["username"] = current.Name,
+                ["displayName"] = current.DisplayName,
+                ["role"] = current.Role,
+                ["permissions"] = permissions.Select(item => (object?)item).ToList(),
                 ["expiresAt"] = _session?.ExpiresAt ?? string.Empty
             }, cancellationToken);
             return;
@@ -1126,6 +1220,21 @@ internal sealed class Session
                 ["ok"] = true
             }, cancellationToken);
             return;
+        }
+
+        // 管理类与运维类 op 强制权限校验；其余 op 本次不做访问控制
+        var requiredPermission = Roles.RequiredPermissionOf(frame.OpId);
+        if (requiredPermission is not null)
+        {
+            try
+            {
+                EnsurePermission(requiredPermission);
+            }
+            catch (RpcException error)
+            {
+                await SendErrorAsync(frame.ReqId, error.Code, error.Message, error.Details, cancellationToken);
+                return;
+            }
         }
 
         if (frame.OpId is ProtocolConstants.OpIds.AssetsUpload or ProtocolConstants.OpIds.ImportUpload)
@@ -1651,6 +1760,106 @@ internal sealed class Session
                 return new MaintenanceService(_store).Repair(projectId, safeOnly);
             }
 
+            case ProtocolConstants.OpIds.AdminStatus:
+                return _admin.Status();
+
+            case ProtocolConstants.OpIds.AdminUsersList:
+                return _admin.ListUsers();
+
+            case ProtocolConstants.OpIds.AdminUsersCreate:
+                return _admin.CreateUser(
+                    AdminService.RequireString(payload, "name"),
+                    AdminService.OptionalString(payload, "displayName"),
+                    AdminService.OptionalString(payload, "password"),
+                    AdminService.OptionalString(payload, "role"));
+
+            case ProtocolConstants.OpIds.AdminUsersUpdate:
+                return _admin.UpdateUser(
+                    RequireString(payload, "id"),
+                    AdminService.OptionalString(payload, "displayName"),
+                    AdminService.OptionalString(payload, "role"),
+                    AdminService.OptionalBool(payload, "disabled"),
+                    _session?.UserId);
+
+            case ProtocolConstants.OpIds.AdminUsersDelete:
+                _admin.DeleteUser(RequireString(payload, "id"), _session?.UserId);
+                return null;
+
+            case ProtocolConstants.OpIds.AdminUsersSetPassword:
+                _admin.SetPassword(
+                    RequireString(payload, "id"),
+                    AdminService.RequireString(payload, "newPassword"),
+                    _session?.UserId);
+                return null;
+
+            case ProtocolConstants.OpIds.AdminRolesList:
+                return _admin.ListRoles();
+
+            case ProtocolConstants.OpIds.AdminRolesCreate:
+                return _admin.CreateRole(
+                    RequireString(payload, "key"),
+                    AdminService.OptionalString(payload, "name"),
+                    AdminService.OptionalString(payload, "description"),
+                    AdminService.OptionalStringList(payload, "permissions") ?? new List<string>());
+
+            case ProtocolConstants.OpIds.AdminRolesUpdate:
+                return _admin.UpdateRole(
+                    RequireString(payload, "key"),
+                    AdminService.OptionalString(payload, "name"),
+                    AdminService.OptionalString(payload, "description"),
+                    AdminService.OptionalStringList(payload, "permissions"));
+
+            case ProtocolConstants.OpIds.AdminRolesDelete:
+                _admin.DeleteRole(RequireString(payload, "key"));
+                return null;
+
+            case ProtocolConstants.OpIds.AdminPermissionsList:
+                return _admin.ListPermissions();
+
+            case ProtocolConstants.OpIds.AdminPermissionsCreate:
+                return _admin.CreatePermission(
+                    RequireString(payload, "code"),
+                    AdminService.OptionalString(payload, "name"),
+                    AdminService.OptionalString(payload, "description"),
+                    AdminService.OptionalString(payload, "group"));
+
+            case ProtocolConstants.OpIds.AdminPermissionsUpdate:
+                return _admin.UpdatePermission(
+                    RequireString(payload, "code"),
+                    AdminService.OptionalString(payload, "name"),
+                    AdminService.OptionalString(payload, "description"),
+                    AdminService.OptionalString(payload, "group"));
+
+            case ProtocolConstants.OpIds.AdminPermissionsDelete:
+                _admin.DeletePermission(RequireString(payload, "code"));
+                return null;
+
+            case ProtocolConstants.OpIds.AdminSessionsList:
+                return _admin.ListSessions();
+
+            case ProtocolConstants.OpIds.AdminSessionsRevoke:
+                _admin.RevokeSession(RequireString(payload, "id"));
+                return null;
+
+            case ProtocolConstants.OpIds.AdminDevicesList:
+                return _admin.ListDevices();
+
+            case ProtocolConstants.OpIds.AdminDevicesRevoke:
+                _admin.RevokeDevice(RequireString(payload, "id"));
+                return null;
+
+            case ProtocolConstants.OpIds.AdminInvitesList:
+                return _admin.ListInvites();
+
+            case ProtocolConstants.OpIds.AdminInvitesCreate:
+                return _admin.CreateInvite(
+                    RequireString(payload, "role"),
+                    AdminService.OptionalInt(payload, "ttlHours"));
+
+            case ProtocolConstants.OpIds.AdminInvitesRevoke:
+                _admin.RevokeInvite(RequireString(payload, "id"));
+                return null;
+
             case ProtocolConstants.OpIds.SnapshotsList:
                 return _store.ListSnapshots(RequireString(payload, "id"));
 
@@ -1747,7 +1956,20 @@ internal sealed class Session
         }, cancellationToken);
     }
 
-    private Task SendAsync(Frame frame, CancellationToken cancellationToken)
+    private async Task SendAsync(Frame frame, CancellationToken cancellationToken)
+    {
+        await _sendGate.WaitAsync(cancellationToken);
+        try
+        {
+            await SendRawAsync(frame, cancellationToken);
+        }
+        finally
+        {
+            _sendGate.Release();
+        }
+    }
+
+    private Task SendRawAsync(Frame frame, CancellationToken cancellationToken)
     {
         if (_config.Debug)
         {
@@ -1770,35 +1992,43 @@ internal sealed class Session
             4409 => "server_shutdown",
             _ => "server_shutdown"
         };
-        if (_socket.State is WebSocketState.Open)
+        await _sendGate.WaitAsync();
+        try
         {
+            if (_socket.State is WebSocketState.Open)
+            {
+                try
+                {
+                    await SendRawAsync(new Frame
+                    {
+                        Type = ProtocolConstants.FrameTypes.Bye,
+                        ConnEpoch = _connEpoch,
+                        Payload = Cbor.EncodeStrings(new Dictionary<string, object?>(StringComparer.Ordinal)
+                        {
+                            ["code"] = name,
+                            ["message"] = reason,
+                            ["closeCode"] = (long)code
+                        })
+                    }, CancellationToken.None);
+                }
+                catch (WebSocketException)
+                {
+                    // 对端已断开
+                }
+            }
+            if (_socket.State is not (WebSocketState.Open or WebSocketState.CloseReceived)) return;
             try
             {
-                await SendAsync(new Frame
-                {
-                    Type = ProtocolConstants.FrameTypes.Bye,
-                    ConnEpoch = _connEpoch,
-                    Payload = Cbor.EncodeStrings(new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["code"] = name,
-                        ["message"] = reason,
-                        ["closeCode"] = (long)code
-                    })
-                }, CancellationToken.None);
+                await _socket.CloseAsync(WebSocketCloseStatus.PolicyViolation, reason, CancellationToken.None);
             }
             catch (WebSocketException)
             {
                 // 对端已断开
             }
         }
-        if (_socket.State is not (WebSocketState.Open or WebSocketState.CloseReceived)) return;
-        try
+        finally
         {
-            await _socket.CloseAsync(WebSocketCloseStatus.PolicyViolation, reason, CancellationToken.None);
-        }
-        catch (WebSocketException)
-        {
-            // 对端已断开
+            _sendGate.Release();
         }
     }
 

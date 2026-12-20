@@ -5,7 +5,7 @@ namespace OcEditor.Server;
 /// <summary>SQLite 结构，必须与 packages/oceditor-server/src/db/schema.ts 逐字一致（schema v3）。</summary>
 public static class DatabaseSchema
 {
-    public const int Version = 4;
+    public const int Version = 5;
 
     public const string Sql = """
         PRAGMA journal_mode = WAL;
@@ -136,6 +136,7 @@ public static class DatabaseSchema
           token_hash BLOB NOT NULL,
           salt BLOB NOT NULL,
           label TEXT NOT NULL DEFAULT '',
+          device_id TEXT,
           created_at TEXT NOT NULL,
           last_used_at TEXT,
           expires_at TEXT,
@@ -155,6 +156,28 @@ public static class DatabaseSchema
           first_seen TEXT NOT NULL,
           last_seen TEXT NOT NULL,
           revoked_at TEXT
+        );
+
+        -- 权限目录：权限标识码及其说明
+        CREATE TABLE IF NOT EXISTS permissions (
+          code TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          group_name TEXT NOT NULL DEFAULT 'server',
+          builtin INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        -- 角色：key 即权限字符，permissions_json 为权限标识码数组
+        CREATE TABLE IF NOT EXISTS roles (
+          key TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          permissions_json TEXT NOT NULL DEFAULT '[]',
+          builtin INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
         );
         """;
 }
@@ -185,6 +208,12 @@ public sealed class Database : IDisposable
         _connection = new Microsoft.Data.Sqlite.SqliteConnection(builder.ToString());
         _connection.Open();
         Execute(DatabaseSchema.Sql);
+        // 老库兼容：补 tokens.device_id 列之后再建索引（索引不能放进首次执行的多语句脚本）
+        if (!HasColumn("tokens", "device_id"))
+        {
+            Execute("ALTER TABLE tokens ADD COLUMN device_id TEXT;");
+        }
+        Execute("CREATE INDEX IF NOT EXISTS idx_tokens_device ON tokens(device_id);");
         // 只在升级后写版本号，避免每次启动都改文件（幂等）
         var applied = Convert.ToInt64(Scalar("PRAGMA user_version;") ?? 0L);
         if (applied != DatabaseSchema.Version)
@@ -196,6 +225,12 @@ public sealed class Database : IDisposable
     public string DataDir { get; }
     public string DatabasePath { get; }
     public string AssetsDir { get; }
+
+    private bool HasColumn(string table, string column)
+    {
+        var rows = Query($"PRAGMA table_info({table});");
+        return rows.Any(row => (row.GetValueOrDefault("name") as string) == column);
+    }
 
     public void Execute(string sql)
     {

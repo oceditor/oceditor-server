@@ -25,7 +25,8 @@ internal sealed record AccountSession(
     string UserName,
     string DisplayName,
     string Role,
-    string ExpiresAt);
+    string ExpiresAt,
+    string? DeviceId = null);
 
 /// <summary>
 /// 账号与会话。
@@ -83,6 +84,29 @@ internal sealed class Accounts
         return rows.Select(MapUser).ToList();
     }
 
+    /// <summary>管理端用户列表原始行（含创建/更新时间与是否已设密码，不返回密码与盐）。</summary>
+    public List<Dictionary<string, object?>> ListUserRows()
+    {
+        return _db.Query(
+            """
+            SELECT id, name, display_name, role, created_at, updated_at, disabled_at,
+                   (password_hash IS NOT NULL) AS password_set
+            FROM users ORDER BY created_at;
+            """);
+    }
+
+    public Dictionary<string, object?>? GetUserRow(string userId)
+    {
+        var rows = _db.Query(
+            """
+            SELECT id, name, display_name, role, created_at, updated_at, disabled_at,
+                   (password_hash IS NOT NULL) AS password_set
+            FROM users WHERE id = $id;
+            """,
+            ("$id", userId));
+        return rows.Count == 0 ? null : rows[0];
+    }
+
     /// <summary>创建用户；密码为空表示免密（只能用 API 密钥或会话登录）。</summary>
     public AccountUser CreateUser(string name, string? password, string role = "member", string? displayName = null)
     {
@@ -117,6 +141,42 @@ internal sealed class Accounts
             ("$salt", salt),
             ("$now", Ids.NowIso()),
             ("$id", userId));
+    }
+
+    /// <summary>编辑用户：只更新传入的字段；disabled=true 写禁用时间，false 清空。</summary>
+    public AccountUser? UpdateUser(string userId, string? displayName, string? role, bool? disabled)
+    {
+        var sets = new List<string>();
+        var parameters = new List<(string Name, object? Value)> { ("$id", userId), ("$now", Ids.NowIso()) };
+        if (displayName is not null)
+        {
+            sets.Add("display_name = $display");
+            parameters.Add(("$display", displayName.Trim()));
+        }
+        if (role is not null)
+        {
+            sets.Add("role = $role");
+            parameters.Add(("$role", role));
+        }
+        if (disabled is bool flag)
+        {
+            if (flag)
+            {
+                sets.Add("disabled_at = $now");
+            }
+            else
+            {
+                sets.Add("disabled_at = NULL");
+            }
+        }
+        sets.Add("updated_at = $now");
+        _db.Execute($"UPDATE users SET {string.Join(", ", sets)} WHERE id = $id;", parameters.ToArray());
+        return FindById(userId);
+    }
+
+    public void DeleteUser(string userId)
+    {
+        _db.Execute("DELETE FROM users WHERE id = $id;", ("$id", userId));
     }
 
     /// <summary>把密码派生值转成十六进制串，供连接证明做二次派生。</summary>
@@ -176,26 +236,27 @@ internal sealed class Accounts
         string clientVersion,
         TimeSpan? ttl = null)
     {
-        var token = IssueToken(user, "session", label: deviceName, ttl ?? SessionTtl, tokenId);
+        var token = IssueToken(user, "session", label: deviceName, ttl ?? SessionTtl, tokenId, deviceId);
         UpsertDevice(deviceId, user.Id, deviceName, platform, clientName, clientVersion);
         return token;
     }
 
     /// <summary>为用户签发 API 密钥（PAT），供无人值守客户端使用。</summary>
     public AccountSession IssueApiKey(AccountUser user, string label, TimeSpan? ttl = null)
-        => IssueToken(user, "pat", label, ttl ?? ApiKeyTtl, Ids.New("tok"));
+        => IssueToken(user, "pat", label, ttl ?? ApiKeyTtl, Ids.New("tok"), null);
 
-    private AccountSession IssueToken(AccountUser user, string kind, string label, TimeSpan ttl, string tokenId)
+    private AccountSession IssueToken(AccountUser user, string kind, string label, TimeSpan ttl, string tokenId, string? deviceId)
     {
         var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(TokenHashBytes)).ToLowerInvariant();
         var salt = RandomNumberGenerator.GetBytes(SaltBytes);
         var now = Ids.NowIso();
         var expiresAt = DateTimeOffset.UtcNow.Add(ttl)
             .UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        var finalDeviceId = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId;
         _db.Execute(
             """
-            INSERT INTO tokens (id, user_id, kind, token_hash, salt, label, created_at, expires_at)
-            VALUES ($id, $user, $kind, $hash, $salt, $label, $now, $expires);
+            INSERT INTO tokens (id, user_id, kind, token_hash, salt, label, device_id, created_at, expires_at)
+            VALUES ($id, $user, $kind, $hash, $salt, $label, $device, $now, $expires);
             """,
             ("$id", tokenId),
             ("$user", user.Id),
@@ -203,9 +264,10 @@ internal sealed class Accounts
             ("$hash", HashSecret(secret)),
             ("$salt", salt),
             ("$label", label),
+            ("$device", finalDeviceId),
             ("$now", now),
             ("$expires", expiresAt));
-        return new AccountSession(tokenId, $"ocp_{tokenId}_{secret}", user.Id, user.Name, user.DisplayName, user.Role, expiresAt);
+        return new AccountSession(tokenId, $"ocp_{tokenId}_{secret}", user.Id, user.Name, user.DisplayName, user.Role, expiresAt, finalDeviceId);
     }
 
     /// <summary>校验会话令牌或 API 密钥；过期、吊销、用户停用都返回 null。</summary>
@@ -213,7 +275,7 @@ internal sealed class Accounts
     {
         if (!TrySplitToken(text, out var tokenId, out var secret)) return null;
         var rows = _db.Query(
-            "SELECT id, user_id, kind, token_hash, expires_at, revoked_at FROM tokens WHERE id = $id;",
+            "SELECT id, user_id, kind, token_hash, device_id, expires_at, revoked_at FROM tokens WHERE id = $id;",
             ("$id", tokenId));
         if (rows.Count == 0) return null;
         var row = rows[0];
@@ -223,6 +285,12 @@ internal sealed class Accounts
         if (row["revoked_at"] is not null) return null;
         if (row["expires_at"] is string expires && DateTimeOffset.TryParse(expires, out var when) && when < DateTimeOffset.UtcNow)
             return null;
+        var deviceId = row["device_id"] as string;
+        if (!string.IsNullOrEmpty(deviceId))
+        {
+            var revoked = _db.Scalar("SELECT revoked_at FROM devices WHERE id = $id;", ("$id", deviceId));
+            if (revoked is not null and not DBNull) return null;
+        }
         var user = FindById(row["user_id"] as string ?? string.Empty);
         if (user is null || user.Disabled) return null;
         _db.Execute("UPDATE tokens SET last_used_at = $now WHERE id = $id;", ("$now", Ids.NowIso()), ("$id", tokenId));
@@ -233,7 +301,8 @@ internal sealed class Accounts
             user.Name,
             user.DisplayName,
             user.Role,
-            row["expires_at"] as string ?? string.Empty);
+            row["expires_at"] as string ?? string.Empty,
+            deviceId);
     }
 
     public void RevokeToken(string tokenId)
@@ -242,6 +311,69 @@ internal sealed class Accounts
             "UPDATE tokens SET revoked_at = $now WHERE id = $id AND revoked_at IS NULL;",
             ("$now", Ids.NowIso()),
             ("$id", tokenId));
+    }
+
+    /// <summary>吊销用户全部未吊销令牌（禁用、改角色、重置密码、删除用户时使用）。</summary>
+    public void RevokeUserTokens(string userId)
+    {
+        _db.Execute(
+            "UPDATE tokens SET revoked_at = $now WHERE user_id = $user AND revoked_at IS NULL;",
+            ("$now", Ids.NowIso()),
+            ("$user", userId));
+    }
+
+    /// <summary>会话/PAT 列表（排除邀请码），按创建时间倒序取最近 200 条。</summary>
+    public List<Dictionary<string, object?>> ListTokens()
+    {
+        return _db.Query(
+            """
+            SELECT t.id AS id, t.user_id AS userId, u.name AS userName, t.kind AS kind, t.label AS label,
+                   t.device_id AS deviceId, t.created_at AS createdAt, t.last_used_at AS lastUsedAt,
+                   t.expires_at AS expiresAt, t.revoked_at AS revokedAt
+            FROM tokens t JOIN users u ON u.id = t.user_id
+            WHERE t.kind != 'invite'
+            ORDER BY t.created_at DESC LIMIT 200;
+            """);
+    }
+
+    public Dictionary<string, object?>? GetToken(string tokenId)
+    {
+        var rows = _db.Query(
+            "SELECT id, kind, revoked_at FROM tokens WHERE id = $id;", ("$id", tokenId));
+        return rows.Count == 0 ? null : rows[0];
+    }
+
+    /// <summary>设备列表，按最近使用倒序取最近 200 条。</summary>
+    public List<Dictionary<string, object?>> ListDevices()
+    {
+        return _db.Query(
+            """
+            SELECT d.id AS id, d.user_id AS userId, u.name AS userName, d.name AS name, d.platform AS platform,
+                   d.client_name AS clientName, d.client_ver AS clientVersion,
+                   d.first_seen AS createdAt, d.last_seen AS lastUsedAt, d.revoked_at AS revokedAt
+            FROM devices d JOIN users u ON u.id = d.user_id
+            ORDER BY d.last_seen DESC LIMIT 200;
+            """);
+    }
+
+    /// <summary>吊销设备：同时吊销关联该设备的全部令牌。设备不存在返回 false。</summary>
+    public bool RevokeDevice(string deviceId)
+    {
+        var exists = _db.Scalar("SELECT COUNT(*) FROM devices WHERE id = $id;", ("$id", deviceId));
+        if (exists is not long count || count == 0) return false;
+        var now = Ids.NowIso();
+        _db.Transaction(() =>
+        {
+            _db.Execute(
+                "UPDATE devices SET revoked_at = $now WHERE id = $id AND revoked_at IS NULL;",
+                ("$now", now),
+                ("$id", deviceId));
+            _db.Execute(
+                "UPDATE tokens SET revoked_at = $now WHERE device_id = $id AND revoked_at IS NULL;",
+                ("$now", now),
+                ("$id", deviceId));
+        });
+        return true;
     }
 
     public static bool TrySplitToken(string text, out string tokenId, out string secret)
@@ -378,6 +510,26 @@ internal sealed class Accounts
         var rest = text[4..];
         var split = rest.LastIndexOf('_');
         return split > 0 ? rest[..split] : null;
+    }
+
+    /// <summary>邀请码列表，按创建时间倒序取最近 200 条；label 即角色 key。</summary>
+    public List<Dictionary<string, object?>> ListInvites()
+    {
+        return _db.Query(
+            """
+            SELECT id AS id, label AS role, created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt
+            FROM tokens WHERE kind = 'invite'
+            ORDER BY created_at DESC LIMIT 200;
+            """);
+    }
+
+    /// <summary>撤销邀请码；id 不存在或不是邀请码返回 false。</summary>
+    public bool RevokeInvite(string id)
+    {
+        var rows = _db.Query("SELECT kind FROM tokens WHERE id = $id;", ("$id", id));
+        if (rows.Count == 0 || (rows[0]["kind"] as string) != "invite") return false;
+        RevokeToken(id);
+        return true;
     }
 
     /// <summary>设置或清除密码：传 null/空表示该账号只能用邀请码、密钥或设备令牌入场。</summary>
