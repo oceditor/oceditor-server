@@ -20,7 +20,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\shared\OcEditor.Protocol\OcEditor.Protocol.csproj" />
+    <ProjectReference Include="..\oceditor-core\shared\OcEditor.Protocol\OcEditor.Protocol.csproj" />
   </ItemGroup>
 
 </Project>
