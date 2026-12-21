@@ -1002,7 +1002,8 @@ internal sealed class Session
                 var decodeLimits = new FrameDecodeLimits
                 {
                     PreAuth = !_authenticated,
-                    AllowJson = _config.Debug,
+                    // 服务端只实现 CBOR 载荷解码；生产与调试模式均拒绝 ENC=JSON，不保留双解析器入口
+                    AllowJson = false,
                     AllowCompressed = false
                 };
                 var frame = FrameCodec.Decode(message, decodeLimits);
