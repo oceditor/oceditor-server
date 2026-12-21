@@ -27,22 +27,35 @@ public static class CompressionCodec
         return output.ToArray();
     }
 
-    public static byte[] Decompress(byte algorithm, byte[] data, int expectedLength)
+    public static byte[] Decompress(byte algorithm, byte[] data, int expectedLength, int maxBytes = ProtocolConstants.MaxInflateBytes)
     {
         if (algorithm != ProtocolConstants.CompressionAlgorithms.Deflate)
         {
             throw new ProtocolException($"未实现的压缩算法：{algorithm}");
         }
+        if (expectedLength < 0 || expectedLength > maxBytes)
+        {
+            throw new ProtocolException("解压后长度超过上限", "payload_too_large");
+        }
         using var input = new MemoryStream(data);
         using var stream = new DeflateStream(input, CompressionMode.Decompress);
         using var output = new MemoryStream();
-        stream.CopyTo(output);
-        var result = output.ToArray();
-        if (result.Length != expectedLength)
+        var buffer = new byte[8192];
+        int read;
+        // 有界流式解压：累计超过声明长度立即中止，不信任压缩流实际产物
+        while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
         {
-            throw new ProtocolException($"解压后长度不符：期望 {expectedLength}，实际 {result.Length}");
+            if (output.Length + read > expectedLength)
+            {
+                throw new ProtocolException($"解压后长度超过声明：> {expectedLength}");
+            }
+            output.Write(buffer, 0, read);
         }
-        return result;
+        if (output.Length != expectedLength)
+        {
+            throw new ProtocolException($"解压后长度不符：期望 {expectedLength}，实际 {output.Length}");
+        }
+        return output.ToArray();
     }
 
     public static Frame MaybeCompress(
@@ -60,7 +73,9 @@ public static class CompressionCodec
         if (raw.Length < threshold) return frame;
 
         var compressed = Compress(algorithm, raw, level);
-        if (compressed.Length * 100 > raw.Length * minRatio) return frame;
+        // compMinRatio 语义：压缩后长度相对原文的最大百分比；夹到 [10,100]，不再接受“压胀”帧
+        var effectiveMinRatio = Math.Clamp(minRatio, 10, 100);
+        if (compressed.Length * 100 > raw.Length * effectiveMinRatio) return frame;
 
         return new Frame
         {
@@ -81,7 +96,6 @@ public static class CompressionCodec
             HasExt = ext.Length > 0,
             HasCrc32c = frame.HasCrc32c,
             HasStatus = frame.HasStatus,
-            AckReq = frame.AckReq,
             Idempotent = frame.Idempotent,
             Payload = compressed,
             Ext = null
@@ -123,7 +137,6 @@ public static class CompressionCodec
             HasExt = extLength > 0,
             HasCrc32c = frame.HasCrc32c,
             HasStatus = frame.HasStatus,
-            AckReq = frame.AckReq,
             Idempotent = frame.Idempotent,
             Payload = payload,
             Ext = ext

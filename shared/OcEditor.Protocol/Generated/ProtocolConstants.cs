@@ -23,8 +23,19 @@ public static class ProtocolConstants
     public const int HeartbeatMs = 20000;
     public const int PayloadMaxBytes = 8388608;
     public const int MaxExtBytes = 1048576;
+    public const int MaxVarintBytes = 5;
+    public const ulong MaxVarintValue = 4294967295UL;
+    public const int PreAuthPayloadMaxBytes = 65536;
+    public const int PreAuthInflateMaxBytes = 262144;
+    public const int MaxCborDepth = 64;
+    public const int MaxCborContainerItems = 65536;
+    public const int MaxCborStringBytes = 8388608;
+    public const int MaxExportBytes = 268435456;
+    public const int StreamIdleTimeoutMs = 15000;
+    public const int StreamMaxDurationMs = 600000;
+    public const int IdempotencyTtlHours = 24;
     public const int CompressionDefaultThreshold = 1024;
-    public const int CompressionDefaultMinRatio = 115;
+    public const int CompressionDefaultMinRatio = 87;
     public const uint ModOpFlag = 2147483648u;
     public const uint ModLocalMask = 65535u;
     public const uint ModIndexShift = 16u;
@@ -51,7 +62,6 @@ public static class ProtocolConstants
         public const byte HasExt = 1 << 2;
         public const byte HasCrc32c = 1 << 3;
         public const byte HasStatus = 1 << 4;
-        public const byte AckReq = 1 << 5;
     }
 
     public static class Encodings
@@ -136,6 +146,12 @@ public static class ProtocolConstants
         public const uint AdminInvitesList = 55;
         public const uint AdminInvitesCreate = 56;
         public const uint AdminInvitesRevoke = 57;
+        public const uint ProjectsMembersList = 58;
+        public const uint ProjectsMembersSet = 59;
+        public const uint ProjectsMembersRemove = 60;
+        public const uint ProjectsMembersCandidates = 61;
+        public const uint AdminAuditList = 62;
+        public const uint ProjectsAuditList = 63;
     }
 
     public static class ErrorIds
@@ -231,7 +247,13 @@ public static class ProtocolConstants
         [54] = "admin.devices.revoke",
         [55] = "admin.invites.list",
         [56] = "admin.invites.create",
-        [57] = "admin.invites.revoke"
+        [57] = "admin.invites.revoke",
+        [58] = "projects.members.list",
+        [59] = "projects.members.set",
+        [60] = "projects.members.remove",
+        [61] = "projects.members.candidates",
+        [62] = "admin.audit.list",
+        [63] = "projects.audit.list"
     };
 
     public static readonly IReadOnlyDictionary<ushort, string> ErrorNames = new Dictionary<ushort, string>
@@ -306,6 +328,7 @@ public static class ProtocolConstants
 
     public static readonly IReadOnlySet<uint> ReadOnlyOps = new HashSet<uint>
     {
+        35,
         1,
         3,
         9,
@@ -324,7 +347,11 @@ public static class ProtocolConstants
         47,
         51,
         53,
-        55
+        55,
+        58,
+        61,
+        62,
+        63
     };
 
     public static readonly IReadOnlySet<uint> IdempotentOps = new HashSet<uint>
@@ -347,6 +374,318 @@ public static class ProtocolConstants
         47,
         51,
         53,
-        55
+        55,
+        58,
+        61,
+        62,
+        63
+    };
+
+    /// <summary>server.* 权限映射（由 ops.yaml opMeta 生成，禁止默认放行）。</summary>
+    public static readonly IReadOnlyDictionary<uint, string> OpPermissions = new Dictionary<uint, string>
+    {
+        [1] = "project.list",
+        [2] = "project.create",
+        [3] = "project.read",
+        [4] = "project.write",
+        [5] = "project.owner",
+        [6] = "project.owner",
+        [7] = "project.write",
+        [8] = "project.write",
+        [9] = "project.read",
+        [10] = "project.read",
+        [11] = "project.read",
+        [12] = "project.write",
+        [13] = "project.write",
+        [14] = "project.write",
+        [15] = "project.write",
+        [16] = "project.read",
+        [17] = "project.write",
+        [18] = "server.backups.read",
+        [19] = "server.backups.write",
+        [20] = "server.backups.write",
+        [21] = "server.backups.restore",
+        [22] = "project.read",
+        [23] = "project.write",
+        [24] = "project.read",
+        [25] = "project.write",
+        [26] = "project.write",
+        [27] = "project.read",
+        [28] = "project.write",
+        [29] = "project.read",
+        [30] = "project.import",
+        [31] = "server.maintenance.run",
+        [32] = "server.maintenance.run",
+        [33] = "auth.login",
+        [34] = "auth.self",
+        [35] = "auth.self",
+        [36] = "auth.bootstrap",
+        [37] = "server.status.read",
+        [38] = "server.users.read",
+        [39] = "server.users.create",
+        [40] = "server.users.update",
+        [41] = "server.users.delete",
+        [42] = "server.users.password",
+        [43] = "server.roles.read",
+        [44] = "server.roles.create",
+        [45] = "server.roles.update",
+        [46] = "server.roles.delete",
+        [47] = "server.permissions.read",
+        [48] = "server.permissions.create",
+        [49] = "server.permissions.update",
+        [50] = "server.permissions.delete",
+        [51] = "server.sessions.read",
+        [52] = "server.sessions.revoke",
+        [53] = "server.devices.read",
+        [54] = "server.devices.revoke",
+        [55] = "server.invites.read",
+        [56] = "server.invites.create",
+        [57] = "server.invites.revoke",
+        [58] = "project.read",
+        [59] = "project.owner",
+        [60] = "project.owner",
+        [61] = "project.owner",
+        [62] = "server.audit.read",
+        [63] = "project.owner"
+    };
+
+    /// <summary>op 作用域声明（auth/global/project/server），由 ops.yaml opMeta 生成。</summary>
+    public static readonly IReadOnlyDictionary<uint, string> OpScopes = new Dictionary<uint, string>
+    {
+        [1] = "global",
+        [2] = "global",
+        [3] = "project",
+        [4] = "project",
+        [5] = "project",
+        [6] = "project",
+        [7] = "project",
+        [8] = "project",
+        [9] = "project",
+        [10] = "project",
+        [11] = "project",
+        [12] = "project",
+        [13] = "project",
+        [14] = "project",
+        [15] = "project",
+        [16] = "project",
+        [17] = "project",
+        [18] = "server",
+        [19] = "server",
+        [20] = "server",
+        [21] = "server",
+        [22] = "project",
+        [23] = "project",
+        [24] = "project",
+        [25] = "project",
+        [26] = "project",
+        [27] = "project",
+        [28] = "project",
+        [29] = "project",
+        [30] = "project",
+        [31] = "global",
+        [32] = "project",
+        [33] = "auth",
+        [34] = "auth",
+        [35] = "auth",
+        [36] = "auth",
+        [37] = "server",
+        [38] = "server",
+        [39] = "server",
+        [40] = "server",
+        [41] = "server",
+        [42] = "server",
+        [43] = "server",
+        [44] = "server",
+        [45] = "server",
+        [46] = "server",
+        [47] = "server",
+        [48] = "server",
+        [49] = "server",
+        [50] = "server",
+        [51] = "server",
+        [52] = "server",
+        [53] = "server",
+        [54] = "server",
+        [55] = "server",
+        [56] = "server",
+        [57] = "server",
+        [58] = "project",
+        [59] = "project",
+        [60] = "project",
+        [61] = "project",
+        [62] = "server",
+        [63] = "project"
+    };
+
+    /// <summary>project op 守卫（由 ops.yaml opMeta 生成）：最低访问级别与工程 id 来源字段。</summary>
+    public static readonly IReadOnlyDictionary<uint, (string Access, string Field)> OpProjectGuards =
+        new Dictionary<uint, (string Access, string Field)>
+        {
+            [3] = ("read", "id"),
+            [4] = ("write", "id"),
+            [5] = ("owner", "id"),
+            [6] = ("owner", "id"),
+            [7] = ("write", "id"),
+            [8] = ("write", "id"),
+            [9] = ("read", "id"),
+            [10] = ("read", "id"),
+            [11] = ("read", "id"),
+            [12] = ("write", "id"),
+            [13] = ("write", "id"),
+            [14] = ("write", "id"),
+            [15] = ("write", "id"),
+            [16] = ("read", "id"),
+            [17] = ("write", "record.projectId"),
+            [22] = ("read", "id"),
+            [23] = ("write", "id"),
+            [24] = ("read", "id"),
+            [25] = ("write", "id"),
+            [26] = ("write", "projectId"),
+            [27] = ("read", "projectId"),
+            [28] = ("write", "projectId"),
+            [29] = ("read", "projectId"),
+            [30] = ("write", "projectId"),
+            [32] = ("write", "projectId"),
+            [58] = ("read", "id"),
+            [59] = ("owner", "id"),
+            [60] = ("owner", "id"),
+            [61] = ("owner", "id"),
+            [63] = ("owner", "id")
+        };
+
+    /// <summary>授予上限分类（由 ops.yaml opMeta.grant 生成）。</summary>
+    public static readonly IReadOnlyDictionary<uint, string> OpGrants = new Dictionary<uint, string>
+    {
+        [1] = "none",
+        [2] = "none",
+        [3] = "none",
+        [4] = "none",
+        [5] = "none",
+        [6] = "none",
+        [7] = "none",
+        [8] = "none",
+        [9] = "none",
+        [10] = "none",
+        [11] = "none",
+        [12] = "none",
+        [13] = "none",
+        [14] = "none",
+        [15] = "none",
+        [16] = "none",
+        [17] = "none",
+        [18] = "none",
+        [19] = "none",
+        [20] = "none",
+        [21] = "backup.all",
+        [22] = "none",
+        [23] = "none",
+        [24] = "none",
+        [25] = "none",
+        [26] = "none",
+        [27] = "none",
+        [28] = "none",
+        [29] = "none",
+        [30] = "none",
+        [31] = "none",
+        [32] = "none",
+        [33] = "none",
+        [34] = "none",
+        [35] = "none",
+        [36] = "none",
+        [37] = "none",
+        [38] = "none",
+        [39] = "user.role",
+        [40] = "user.role",
+        [41] = "user.existing",
+        [42] = "user.existing",
+        [43] = "none",
+        [44] = "role.permissions",
+        [45] = "role.permissions",
+        [46] = "role.permissions",
+        [47] = "none",
+        [48] = "none",
+        [49] = "none",
+        [50] = "none",
+        [51] = "none",
+        [52] = "user.existing",
+        [53] = "none",
+        [54] = "user.existing",
+        [55] = "none",
+        [56] = "invite.role",
+        [57] = "invite.role",
+        [58] = "none",
+        [59] = "none",
+        [60] = "none",
+        [61] = "none",
+        [62] = "none",
+        [63] = "none"
+    };
+
+    /// <summary>结果形态（collection / single / stream / scalar），用于第 4 类集合可见性规则。</summary>
+    public static readonly IReadOnlyDictionary<uint, string> OpResultKinds = new Dictionary<uint, string>
+    {
+        [1] = "collection",
+        [2] = "single",
+        [3] = "single",
+        [4] = "single",
+        [5] = "scalar",
+        [6] = "scalar",
+        [7] = "single",
+        [8] = "single",
+        [9] = "collection",
+        [10] = "single",
+        [11] = "collection",
+        [12] = "single",
+        [13] = "single",
+        [14] = "scalar",
+        [15] = "single",
+        [16] = "single",
+        [17] = "scalar",
+        [18] = "collection",
+        [19] = "single",
+        [20] = "scalar",
+        [21] = "single",
+        [22] = "collection",
+        [23] = "single",
+        [24] = "single",
+        [25] = "single",
+        [26] = "stream",
+        [27] = "stream",
+        [28] = "scalar",
+        [29] = "stream",
+        [30] = "stream",
+        [31] = "collection",
+        [32] = "single",
+        [33] = "single",
+        [34] = "scalar",
+        [35] = "single",
+        [36] = "single",
+        [37] = "single",
+        [38] = "collection",
+        [39] = "single",
+        [40] = "single",
+        [41] = "scalar",
+        [42] = "scalar",
+        [43] = "collection",
+        [44] = "single",
+        [45] = "single",
+        [46] = "scalar",
+        [47] = "collection",
+        [48] = "single",
+        [49] = "single",
+        [50] = "scalar",
+        [51] = "collection",
+        [52] = "scalar",
+        [53] = "collection",
+        [54] = "scalar",
+        [55] = "collection",
+        [56] = "single",
+        [57] = "scalar",
+        [58] = "collection",
+        [59] = "collection",
+        [60] = "collection",
+        [61] = "collection",
+        [62] = "collection",
+        [63] = "collection"
     };
 }

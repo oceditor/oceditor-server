@@ -191,8 +191,15 @@ internal sealed class Accounts
     {
         var digest = PasswordDigestHex(user);
         if (digest.Length == 0) return string.Empty;
+        return ExpectedProofForDigest(digest, salt, iterations);
+    }
+
+    /// <summary>由摘要十六进制串做第二段 PBKDF2；不存在用户时也用假摘要执行等代价计算，避免时序枚举。</summary>
+    public static string ExpectedProofForDigest(string digestHex, byte[] salt, int iterations)
+    {
+        if (digestHex.Length == 0) return string.Empty;
         var derived = Rfc2898DeriveBytes.Pbkdf2(
-            Encoding.UTF8.GetBytes(digest),
+            Encoding.UTF8.GetBytes(digestHex),
             salt,
             iterations,
             HashAlgorithmName.SHA256,
@@ -253,10 +260,22 @@ internal sealed class Accounts
         var expiresAt = DateTimeOffset.UtcNow.Add(ttl)
             .UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
         var finalDeviceId = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId;
+        if (kind == "session" && finalDeviceId is not null)
+        {
+            // 同一设备只保留一个活动会话：刷新/重连产生的新令牌会让同设备旧会话立即失效
+            _db.Execute(
+                """
+                UPDATE tokens SET revoked_at = $now
+                WHERE user_id = $user AND device_id = $device AND kind = 'session' AND revoked_at IS NULL;
+                """,
+                ("$now", now),
+                ("$user", user.Id),
+                ("$device", finalDeviceId));
+        }
         _db.Execute(
             """
-            INSERT INTO tokens (id, user_id, kind, token_hash, salt, label, device_id, created_at, expires_at)
-            VALUES ($id, $user, $kind, $hash, $salt, $label, $device, $now, $expires);
+            INSERT INTO tokens (id, user_id, kind, token_hash, salt, label, device_id, auth_epoch, created_at, expires_at)
+            VALUES ($id, $user, $kind, $hash, $salt, $label, $device, $epoch, $now, $expires);
             """,
             ("$id", tokenId),
             ("$user", user.Id),
@@ -265,17 +284,22 @@ internal sealed class Accounts
             ("$salt", salt),
             ("$label", label),
             ("$device", finalDeviceId),
+            ("$epoch", _db.AuthEpoch),
             ("$now", now),
             ("$expires", expiresAt));
         return new AccountSession(tokenId, $"ocp_{tokenId}_{secret}", user.Id, user.Name, user.DisplayName, user.Role, expiresAt, finalDeviceId);
     }
 
-    /// <summary>校验会话令牌或 API 密钥；过期、吊销、用户停用都返回 null。</summary>
-    public AccountSession? ValidateToken(string text)
+    /// <summary>
+    /// 校验会话令牌或 API 密钥；过期、吊销、世代不匹配、用户停用都返回 null。
+    /// expectedKind 非空时要求令牌类型一致（apikey→pat / session→session）；
+    /// expectedKind=session 时还要求令牌记录的 deviceId 与请求方声明完全一致。
+    /// </summary>
+    public AccountSession? ValidateToken(string text, string? expectedKind = null, string? expectedDeviceId = null)
     {
         if (!TrySplitToken(text, out var tokenId, out var secret)) return null;
         var rows = _db.Query(
-            "SELECT id, user_id, kind, token_hash, device_id, expires_at, revoked_at FROM tokens WHERE id = $id;",
+            "SELECT id, user_id, kind, token_hash, device_id, auth_epoch, expires_at, revoked_at FROM tokens WHERE id = $id;",
             ("$id", tokenId));
         if (rows.Count == 0) return null;
         var row = rows[0];
@@ -285,7 +309,20 @@ internal sealed class Accounts
         if (row["revoked_at"] is not null) return null;
         if (row["expires_at"] is string expires && DateTimeOffset.TryParse(expires, out var when) && when < DateTimeOffset.UtcNow)
             return null;
+        var epoch = row["auth_epoch"] is null or DBNull ? 0L : Convert.ToInt64(row["auth_epoch"]);
+        if (epoch != _db.AuthEpoch) return null;
+        var kind = row["kind"] as string ?? string.Empty;
+        if (expectedKind is not null && !string.Equals(kind, expectedKind, StringComparison.Ordinal)) return null;
         var deviceId = row["device_id"] as string;
+        if (expectedKind == "session")
+        {
+            if (string.IsNullOrEmpty(deviceId)) return null;
+            if (string.IsNullOrEmpty(expectedDeviceId) ||
+                !string.Equals(deviceId, expectedDeviceId, StringComparison.Ordinal))
+            {
+                return null;
+            }
+        }
         if (!string.IsNullOrEmpty(deviceId))
         {
             var revoked = _db.Scalar("SELECT revoked_at FROM devices WHERE id = $id;", ("$id", deviceId));
@@ -322,26 +359,71 @@ internal sealed class Accounts
             ("$user", userId));
     }
 
-    /// <summary>会话/PAT 列表（排除邀请码），按创建时间倒序取最近 200 条。</summary>
-    public List<Dictionary<string, object?>> ListTokens()
+    /// <summary>会话/PAT 列表（排除邀请码），按创建时间倒序取最近 200 条；activeOnly 只取未吊销未过期项。</summary>
+    public List<Dictionary<string, object?>> ListTokens(bool activeOnly = true)
     {
+        var where = activeOnly
+            ? "WHERE t.kind != 'invite' AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at >= $now)"
+            : "WHERE t.kind != 'invite'";
+        var parameters = activeOnly
+            ? new[] { ("$now", (object?)Ids.NowIso()) }
+            : Array.Empty<(string, object?)>();
         return _db.Query(
-            """
+            $"""
             SELECT t.id AS id, t.user_id AS userId, u.name AS userName, t.kind AS kind, t.label AS label,
                    t.device_id AS deviceId, t.created_at AS createdAt, t.last_used_at AS lastUsedAt,
                    t.expires_at AS expiresAt, t.revoked_at AS revokedAt
             FROM tokens t JOIN users u ON u.id = t.user_id
-            WHERE t.kind != 'invite'
+            {where}
             ORDER BY t.created_at DESC LIMIT 200;
-            """);
+            """,
+            parameters);
     }
 
     public Dictionary<string, object?>? GetToken(string tokenId)
     {
         var rows = _db.Query(
-            "SELECT id, kind, revoked_at FROM tokens WHERE id = $id;", ("$id", tokenId));
+            "SELECT id, kind, user_id, revoked_at FROM tokens WHERE id = $id;", ("$id", tokenId));
         return rows.Count == 0 ? null : rows[0];
     }
+
+    /// <summary>查询设备所属用户 id；设备不存在返回 null。</summary>
+    public string? GetDeviceUserId(string deviceId)
+    {
+        var value = _db.Scalar("SELECT user_id FROM devices WHERE id = $id;", ("$id", deviceId));
+        return value as string;
+    }
+
+    /// <summary>查看未过期且未吊销邀请码携带的角色（不消费）；无效返回 null。</summary>
+    public string? PeekInviteRole(string inviteCode)
+    {
+        var rows = _db.Query(
+            "SELECT label, auth_epoch, expires_at, revoked_at FROM tokens WHERE kind = 'invite' AND id = $id;",
+            ("$id", ParseInviteId(inviteCode) ?? string.Empty));
+        if (rows.Count == 0) return null;
+        var row = rows[0];
+        if (row["revoked_at"] is not null) return null;
+        var epoch = row["auth_epoch"] is null or DBNull ? 0L : Convert.ToInt64(row["auth_epoch"]);
+        if (epoch != _db.AuthEpoch) return null;
+        if (row["expires_at"] is string expires &&
+            DateTimeOffset.TryParse(expires, out var when) &&
+            when < DateTimeOffset.UtcNow)
+        {
+            return null;
+        }
+        return row["label"] as string ?? "member";
+    }
+
+    /// <summary>邀请令牌列表/撤销用：按邀请 id 取角色；不存在或不是邀请返回 null。</summary>
+    public string? GetInviteRole(string id)
+    {
+        var rows = _db.Query("SELECT kind, label FROM tokens WHERE id = $id;", ("$id", id));
+        if (rows.Count == 0 || (rows[0]["kind"] as string) != "invite") return null;
+        return rows[0]["label"] as string ?? "member";
+    }
+
+    /// <summary>递增不可回滚的鉴权世代号（备份还原后调用，旧令牌与在线会话全部失效）。</summary>
+    public long IncrementAuthEpoch() => _db.IncrementAuthEpoch();
 
     /// <summary>设备列表，按最近使用倒序取最近 200 条。</summary>
     public List<Dictionary<string, object?>> ListDevices()
@@ -374,6 +456,58 @@ internal sealed class Accounts
                 ("$id", deviceId));
         });
         return true;
+    }
+
+    /// <summary>
+    /// 历史重复设备一次性合并（meta 键 devices.deduped）：同用户同设备画像只保留最近使用的一条，
+    /// 组内其它设备的令牌改挂到保留项后删除。
+    /// </summary>
+    public int DedupDevices()
+    {
+        const string key = "devices.deduped";
+        if (GetMeta(key) == "1") return 0;
+        var merged = 0;
+        _db.Transaction(() =>
+        {
+            var groups = _db.Query(
+                """
+                SELECT user_id, name, platform, client_name, client_ver
+                FROM devices
+                GROUP BY user_id, name, platform, client_name, client_ver
+                HAVING COUNT(*) > 1;
+                """);
+            foreach (var group in groups)
+            {
+                var rows = _db.Query(
+                    """
+                    SELECT id FROM devices
+                    WHERE user_id = $user AND name = $name AND platform = $platform
+                      AND client_name = $client AND client_ver = $ver
+                    ORDER BY last_seen DESC, first_seen DESC, id DESC;
+                    """,
+                    ("$user", group.GetValueOrDefault("user_id")),
+                    ("$name", group.GetValueOrDefault("name")),
+                    ("$platform", group.GetValueOrDefault("platform")),
+                    ("$client", group.GetValueOrDefault("client_name")),
+                    ("$ver", group.GetValueOrDefault("client_ver")));
+                if (rows.Count < 2) continue;
+                var keep = rows[0].GetValueOrDefault("id") as string;
+                if (string.IsNullOrEmpty(keep)) continue;
+                foreach (var row in rows.Skip(1))
+                {
+                    var duplicate = row.GetValueOrDefault("id") as string;
+                    if (string.IsNullOrEmpty(duplicate)) continue;
+                    _db.Execute(
+                        "UPDATE tokens SET device_id = $keep WHERE device_id = $duplicate;",
+                        ("$keep", keep),
+                        ("$duplicate", duplicate));
+                    _db.Execute("DELETE FROM devices WHERE id = $id;", ("$id", duplicate));
+                    merged++;
+                }
+            }
+        });
+        SetMeta(key, "1");
+        return merged;
     }
 
     public static bool TrySplitToken(string text, out string tokenId, out string secret)
@@ -423,8 +557,17 @@ internal sealed class Accounts
 
     private const string BootstrapHashKey = "bootstrap.code_hash";
     private const string BootstrapExpiryKey = "bootstrap.expires_at";
+    private const string BootstrapClosedKey = "bootstrap.closed";
+    private const string FakeKeyMeta = "auth.fake_key";
 
-    /// <summary>生成一次性引导码（只打印给运维），库里只存摘要与过期时间。</summary>
+    /// <summary>bootstrap 是否仍开放：仅当库中尚无任何账号且存在未消费引导码。</summary>
+    public bool IsBootstrapOpen =>
+        UserCount() == 0 &&
+        GetMeta(BootstrapClosedKey) != "1" &&
+        !string.IsNullOrEmpty(GetMeta(BootstrapHashKey)) &&
+        !string.IsNullOrEmpty(GetMeta(BootstrapExpiryKey));
+
+    /// <summary>生成一次性引导码（只打印给 TTY 或写入 0600 文件），库里只存摘要与过期时间。</summary>
     public string CreateBootstrapCode(TimeSpan ttl)
     {
         var code = $"ocb_{Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()}";
@@ -435,17 +578,102 @@ internal sealed class Accounts
         return code;
     }
 
-    /// <summary>消费引导码：过期或已用（库里已删）都返回 false。</summary>
+    /// <summary>消费引导码（事务内）：过期或已用都返回 false，成功后永久关闭 bootstrap。</summary>
     public bool TryConsumeBootstrapCode(string code)
+    {
+        var ok = false;
+        _db.Transaction(() => ok = ConsumeBootstrapCodeUnsafe(code));
+        return ok;
+    }
+
+    private bool ConsumeBootstrapCodeUnsafe(string code)
     {
         var stored = GetMeta(BootstrapHashKey);
         var expires = GetMeta(BootstrapExpiryKey);
         if (string.IsNullOrEmpty(stored) || string.IsNullOrEmpty(expires)) return false;
-        if (!DateTimeOffset.TryParse(expires, out var when) || when < DateTimeOffset.UtcNow) return false;
+        if (!DateTimeOffset.TryParse(expires, out var when) || when < DateTimeOffset.UtcNow)
+        {
+            ClearBootstrapMeta();
+            return false;
+        }
         if (!ConstantTimeEquals(HashSecretHex(code.Trim()), stored)) return false;
-        SetMeta(BootstrapHashKey, string.Empty);
-        SetMeta(BootstrapExpiryKey, string.Empty);
+        ClearBootstrapMeta();
+        SetMeta(BootstrapClosedKey, "1");
         return true;
+    }
+
+    private void ClearBootstrapMeta()
+    {
+        _db.Execute(
+            "DELETE FROM meta WHERE key IN ($hash, $expiry);",
+            ("$hash", BootstrapHashKey),
+            ("$expiry", BootstrapExpiryKey));
+    }
+
+    /// <summary>
+    /// 原子引导管理员：校验“尚无任何账号 + 引导码有效”，消费码、创建 server_admin、签发会话、永久关闭 bootstrap
+    /// 在同一事务内完成。任意一步失败都由调用方抛异常回滚。
+    /// </summary>
+    public AccountSession? BootstrapAdmin(
+        string code,
+        string normalizedName,
+        string displayName,
+        string? password,
+        string deviceId,
+        string deviceName,
+        string platform,
+        string clientName,
+        string clientVersion)
+    {
+        AccountSession? session = null;
+        _db.Transaction(() =>
+        {
+            if (UserCount() > 0 || GetMeta(BootstrapClosedKey) == "1") return;
+            if (!ConsumeBootstrapCodeUnsafe(code)) return;
+            if (FindByName(normalizedName) is not null)
+            {
+                throw new InvalidOperationException("用户名已存在");
+            }
+            var user = CreateUser(normalizedName, password, role: "server_admin", displayName: displayName);
+            session = IssueSession(user, Ids.New("tok"), deviceId, deviceName, platform, clientName, clientVersion);
+            SetMeta(BootstrapClosedKey, "1");
+        });
+        return session;
+    }
+
+    /// <summary>确定性伪盐：对不存在/禁用用户返回与真实用户同形状的 challenge，防用户名枚举。</summary>
+    public string FakePasswordSaltBase64(string normalizedName)
+    {
+        var key = GetOrCreateSecret(FakeKeyMeta);
+        var mac = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(normalizedName));
+        return Convert.ToBase64String(mac.AsSpan(0, SaltBytes).ToArray());
+    }
+
+    /// <summary>不存在用户 step2 使用的假摘要，保证同样执行一次 120k PBKDF2。</summary>
+    public string FakeDigestHex(string normalizedName)
+    {
+        var key = GetOrCreateSecret(FakeKeyMeta);
+        return Convert.ToHexString(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes($"digest:{normalizedName}"))).ToLowerInvariant();
+    }
+
+    private byte[] GetOrCreateSecret(string metaKey)
+    {
+        var stored = GetMeta(metaKey);
+        if (!string.IsNullOrEmpty(stored))
+        {
+            try
+            {
+                var bytes = Convert.FromBase64String(stored);
+                if (bytes.Length >= 16) return bytes;
+            }
+            catch
+            {
+                // 损坏时重新生成
+            }
+        }
+        var fresh = RandomNumberGenerator.GetBytes(32);
+        SetMeta(metaKey, Convert.ToBase64String(fresh));
+        return fresh;
     }
 
     private string? GetMeta(string key)
@@ -475,27 +703,30 @@ internal sealed class Accounts
             .UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
         _db.Execute(
             """
-            INSERT INTO tokens (id, user_id, kind, token_hash, salt, label, created_at, expires_at)
-            VALUES ($id, NULL, 'invite', $hash, $salt, $label, $now, $expires);
+            INSERT INTO tokens (id, user_id, kind, token_hash, salt, label, auth_epoch, created_at, expires_at)
+            VALUES ($id, NULL, 'invite', $hash, $salt, $label, $epoch, $now, $expires);
             """,
             ("$id", tokenId),
             ("$hash", HashSecret(secret)),
             ("$salt", salt),
             ("$label", role),
+            ("$epoch", _db.AuthEpoch),
             ("$now", now),
             ("$expires", expiresAt));
         return new AccountSession(tokenId, $"oci_{tokenId}_{secret}", string.Empty, string.Empty, string.Empty, role, expiresAt);
     }
 
-    /// <summary>兑换邀请码：成功即吊销，返回邀请里携带的角色。</summary>
+    /// <summary>兑换邀请码：成功即吊销，返回邀请里携带的角色；备份回滚前的旧邀请因世代不匹配失效。</summary>
     public string? RedeemInvite(string inviteCode)
     {
         var rows = _db.Query(
-            "SELECT id, label, expires_at, revoked_at FROM tokens WHERE kind = 'invite' AND id = $id;",
+            "SELECT id, label, auth_epoch, expires_at, revoked_at FROM tokens WHERE kind = 'invite' AND id = $id;",
             ("$id", ParseInviteId(inviteCode) ?? string.Empty));
         if (rows.Count == 0) return null;
         var row = rows[0];
         if (row["revoked_at"] is not null) return null;
+        var epoch = row["auth_epoch"] is null or DBNull ? 0L : Convert.ToInt64(row["auth_epoch"]);
+        if (epoch != _db.AuthEpoch) return null;
         if (row["expires_at"] is string expires &&
             DateTimeOffset.TryParse(expires, out var when) &&
             when < DateTimeOffset.UtcNow)

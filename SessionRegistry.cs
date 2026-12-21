@@ -42,6 +42,19 @@ internal sealed class SessionRegistry
         }
     }
 
+    /// <summary>解除连接的账号/令牌绑定（登出后立即失效，但保留连接用于重新登录）。</summary>
+    public void Unbind(string connectionId)
+    {
+        lock (_gate)
+        {
+            var index = _entries.FindIndex(item => item.ConnectionId == connectionId);
+            if (index >= 0)
+            {
+                _entries[index] = new Entry(connectionId, _entries[index].Session, string.Empty, string.Empty, null);
+            }
+        }
+    }
+
     public void KickToken(string tokenId, string reason)
     {
         if (string.IsNullOrEmpty(tokenId)) return;
@@ -58,6 +71,12 @@ internal sealed class SessionRegistry
     {
         if (string.IsNullOrEmpty(deviceId)) return;
         KickWhere(item => item.DeviceId == deviceId, reason);
+    }
+
+    /// <summary>踢掉全部在线连接（备份还原后强制重新鉴权）。</summary>
+    public void KickAll(string reason)
+    {
+        KickWhere(_ => true, reason);
     }
 
     private void KickWhere(Func<Entry, bool> predicate, string reason)

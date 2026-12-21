@@ -5,7 +5,7 @@ namespace OcEditor.Server;
 /// <summary>SQLite 结构，必须与 packages/oceditor-server/src/db/schema.ts 逐字一致（schema v3）。</summary>
 public static class DatabaseSchema
 {
-    public const int Version = 5;
+    public const int Version = 8;
 
     public const string Sql = """
         PRAGMA journal_mode = WAL;
@@ -137,6 +137,7 @@ public static class DatabaseSchema
           salt BLOB NOT NULL,
           label TEXT NOT NULL DEFAULT '',
           device_id TEXT,
+          auth_epoch INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
           last_used_at TEXT,
           expires_at TEXT,
@@ -179,6 +180,62 @@ public static class DatabaseSchema
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL
         );
+
+        -- 工程成员：一个工程一行一个用户，role 为 owner / write / read
+        CREATE TABLE IF NOT EXISTS project_members (
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          role       TEXT NOT NULL DEFAULT 'read',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (project_id, user_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_project_members_user ON project_members(user_id);
+
+        -- 审计日志：只追加，不参与业务事务回滚；details 内禁止出现口令/令牌
+        CREATE TABLE IF NOT EXISTS audit_log (
+          id           TEXT PRIMARY KEY,
+          at           TEXT NOT NULL,
+          actor_id     TEXT,
+          actor_name   TEXT NOT NULL DEFAULT '',
+          action       TEXT NOT NULL,
+          project_id   TEXT,
+          target       TEXT NOT NULL DEFAULT '',
+          result       TEXT NOT NULL DEFAULT 'ok',
+          ip           TEXT,
+          details_json TEXT NOT NULL DEFAULT '{}'
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_project ON audit_log(project_id, at DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log(actor_id, at DESC);
+
+        -- 登录失败退避：按 (维度, 键摘要) 跨连接、跨重启持久化
+        CREATE TABLE IF NOT EXISTS auth_throttle (
+          scope TEXT NOT NULL,
+          key_hash TEXT NOT NULL,
+          failures INTEGER NOT NULL DEFAULT 0,
+          locked_until TEXT,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (scope, key_hash)
+        );
+
+        -- 非幂等 op 幂等键结果缓存（按 user_id + idempotency_key 去重）
+        CREATE TABLE IF NOT EXISTS idempotency (
+          user_id TEXT NOT NULL,
+          idempotency_key TEXT NOT NULL,
+          op_id INTEGER NOT NULL,
+          request_hash TEXT NOT NULL,
+          status_code INTEGER,
+          response_json TEXT,
+          claim_token TEXT,
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          PRIMARY KEY (user_id, idempotency_key)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_idempotency_expires ON idempotency(expires_at);
         """;
 }
 
@@ -197,6 +254,8 @@ public sealed class Database : IDisposable
         AssetsDir = Path.Combine(dataDir, "assets");
         Directory.CreateDirectory(AssetsDir);
         DatabasePath = Path.Combine(dataDir, "oceditor.db");
+        AuthEpochPath = Path.Combine(dataDir, "auth-epoch");
+        AuthEpoch = LoadOrCreateAuthEpoch();
         var builder = new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
         {
             DataSource = DatabasePath,
@@ -213,6 +272,16 @@ public sealed class Database : IDisposable
         {
             Execute("ALTER TABLE tokens ADD COLUMN device_id TEXT;");
         }
+        if (!HasColumn("tokens", "auth_epoch"))
+        {
+            Execute("ALTER TABLE tokens ADD COLUMN auth_epoch INTEGER NOT NULL DEFAULT 0;");
+            // 升级前签发的旧令牌视为当前世代，避免升级即全员掉线
+            Execute("UPDATE tokens SET auth_epoch = $epoch WHERE auth_epoch = 0;", ("$epoch", AuthEpoch));
+        }
+        if (!HasColumn("idempotency", "claim_token"))
+        {
+            Execute("ALTER TABLE idempotency ADD COLUMN claim_token TEXT;");
+        }
         Execute("CREATE INDEX IF NOT EXISTS idx_tokens_device ON tokens(device_id);");
         // 只在升级后写版本号，避免每次启动都改文件（幂等）
         var applied = Convert.ToInt64(Scalar("PRAGMA user_version;") ?? 0L);
@@ -225,6 +294,42 @@ public sealed class Database : IDisposable
     public string DataDir { get; }
     public string DatabasePath { get; }
     public string AssetsDir { get; }
+    /// <summary>不可回滚的鉴权世代号侧车文件路径（位于数据库之外，不进入备份）。</summary>
+    public string AuthEpochPath { get; }
+    /// <summary>当前鉴权世代号；备份还原会递增它，使备份中的旧令牌全部失效。</summary>
+    public long AuthEpoch { get; private set; }
+
+    private long LoadOrCreateAuthEpoch()
+    {
+        try
+        {
+            if (File.Exists(AuthEpochPath) &&
+                long.TryParse(File.ReadAllText(AuthEpochPath).Trim(), out var parsed) && parsed > 0)
+            {
+                return parsed;
+            }
+            const long initial = 1;
+            File.WriteAllText(AuthEpochPath, initial.ToString());
+            return initial;
+        }
+        catch
+        {
+            return 1;
+        }
+    }
+
+    /// <summary>还原备份后调用：递增并持久化世代号，所有旧令牌与在线会话必须失效。</summary>
+    public long IncrementAuthEpoch()
+    {
+        lock (_gate)
+        {
+            AuthEpoch = Math.Max(1, AuthEpoch) + 1;
+            var temp = AuthEpochPath + ".tmp";
+            File.WriteAllText(temp, AuthEpoch.ToString());
+            File.Move(temp, AuthEpochPath, overwrite: true);
+            return AuthEpoch;
+        }
+    }
 
     private bool HasColumn(string table, string column)
     {
@@ -280,12 +385,20 @@ public sealed class Database : IDisposable
         }
     }
 
-    /// <summary>以 BEGIN IMMEDIATE 语义执行事务；异常时回滚并重新抛出。</summary>
+    /// <summary>
+    /// 以 BEGIN IMMEDIATE 语义执行事务；异常时回滚并重新抛出。
+    /// 支持嵌套调用：内部调用复用外层事务（由外层统一提交/回滚）。
+    /// </summary>
     public void Transaction(Action action)
     {
         lock (_gate)
         {
-            using var transaction = _connection.BeginTransaction();
+            if (_transaction is not null)
+            {
+                action();
+                return;
+            }
+            using var transaction = _connection.BeginTransaction(deferred: false);
             _transaction = transaction;
             try
             {

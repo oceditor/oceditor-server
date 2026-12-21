@@ -25,8 +25,8 @@ public sealed class MaintenanceService
 
     public MaintenanceService(Store store) => _store = store;
 
-    /// <summary>单工程报告或无 projectId 时的全量报告。</summary>
-    public Dictionary<string, object?> Report(string? projectId)
+    /// <summary>单工程报告或无 projectId 时的全量报告；全量报告只包含 canRead 返回 true 的工程。</summary>
+    public Dictionary<string, object?> Report(string? projectId, Func<string, bool>? canRead = null)
     {
         if (!string.IsNullOrEmpty(projectId))
         {
@@ -43,6 +43,7 @@ public sealed class MaintenanceService
             if (item is not Dictionary<string, object?> meta) continue;
             var id = meta.GetValueOrDefault("id") as string ?? string.Empty;
             if (id.Length == 0) continue;
+            if (canRead is not null && !canRead(id)) continue;
             var project = (Dictionary<string, object?>)_store.GetProject(id);
             var report = Inspect(project);
             issueCount += ((List<object?>)report["issues"]!).Count;

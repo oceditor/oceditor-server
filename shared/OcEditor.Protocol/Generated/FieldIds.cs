@@ -285,6 +285,13 @@ public static class FieldIds
     public const int TtlHours = 298;
     public const int Active = 299;
     public const int UserCount = 300;
+    public const int Access = 301;
+    public const int Members = 302;
+    public const int Target = 303;
+    public const int Result = 304;
+    public const int Ip = 305;
+    public const int Logs = 306;
+    public const int IdempotencyKey = 307;
 
     public static readonly IReadOnlyDictionary<int, string> Names = new Dictionary<int, string>
     {
@@ -564,7 +571,14 @@ public static class FieldIds
         [297] = "newPassword",
         [298] = "ttlHours",
         [299] = "active",
-        [300] = "userCount"
+        [300] = "userCount",
+        [301] = "access",
+        [302] = "members",
+        [303] = "target",
+        [304] = "result",
+        [305] = "ip",
+        [306] = "logs",
+        [307] = "idempotencyKey"
     };
 
     public static readonly IReadOnlyDictionary<string, int> Ids = new Dictionary<string, int>
@@ -845,6 +859,13 @@ public static class FieldIds
         ["newPassword"] = 297,
         ["ttlHours"] = 298,
         ["active"] = 299,
-        ["userCount"] = 300
+        ["userCount"] = 300,
+        ["access"] = 301,
+        ["members"] = 302,
+        ["target"] = 303,
+        ["result"] = 304,
+        ["ip"] = 305,
+        ["logs"] = 306,
+        ["idempotencyKey"] = 307
     };
 }

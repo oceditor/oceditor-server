@@ -62,6 +62,16 @@ internal static class ServerConsole
           maintenance report [projectId]             维护报告（省略 projectId 为全量）
           maintenance repair <projectId> [--all|--safe-only] [--yes]
                                                      维护修复（默认仅安全修复）
+          project list                               列出工程（所有者、成员数、访问摘要）
+          project members <project>                  列出某工程成员与访问级别
+          project permission give <project> <user> [--access read|write|owner]
+                                                     授权或调整级别（owner 等价转移所有权）
+          project permission revoke <project> <user> [--yes]
+                                                     撤销授权（不能撤销 owner，需先 takeown）
+          project takeown <project> [--user <name>] [--yes]
+                                                     转移所有权（缺省给最早的管理员）
+          audit list [--limit <n>] [--project <id|name>] [--user <name>] [--action <prefix>] [--result ok|denied|failed]
+                                                     查看审计日志（主机终端直连，不受 RPC 权限限制）
           help [command]                             帮助；help <command> 查看子命令用法
           exit / quit                                优雅退出服务
         """;
@@ -98,71 +108,109 @@ internal static class ServerConsole
 
     private static bool Execute(string line, AdminService admin, IHostApplicationLifetime lifetime)
     {
+        var opName = "console.unknown";
+        var result = "ok";
+        string? errorCode = null;
+        var shouldExit = false;
         try
         {
             var tokens = Tokenize(line);
             if (tokens.Count == 0) return false;
             var command = tokens[0].ToLowerInvariant();
             var sub = tokens.Count > 1 ? tokens[1].ToLowerInvariant() : string.Empty;
+            // 控制台主体：物理登录，effective permissions 全量、effective scope 通配；仍经统一策略与审计记录
+            opName = "console." + command + (sub.Length > 0 ? "." + sub : string.Empty);
 
             switch (command)
             {
                 case "help":
                 case "?":
                     PrintHelp(tokens.Count > 1 ? tokens[1] : null);
-                    return false;
+                    break;
                 case "exit":
                 case "quit":
                     Console.WriteLine("[console] 正在优雅退出服务…");
                     lifetime.StopApplication();
-                    return true;
+                    shouldExit = true;
+                    break;
                 case "status":
                     PrintStatus(admin);
-                    return false;
+                    break;
                 case "user":
                     HandleUser(sub, tokens, admin);
-                    return false;
+                    break;
                 case "role":
                     HandleRole(sub, tokens, admin);
-                    return false;
+                    break;
                 case "perm":
                     HandlePerm(sub, tokens, admin);
-                    return false;
+                    break;
                 case "session":
                     HandleSession(sub, tokens, admin);
-                    return false;
+                    break;
                 case "device":
                     HandleDevice(sub, tokens, admin);
-                    return false;
+                    break;
                 case "invite":
                     HandleInvite(sub, tokens, admin);
-                    return false;
+                    break;
                 case "backup":
                     HandleBackup(sub, tokens, admin);
-                    return false;
+                    break;
                 case "maintenance":
                     HandleMaintenance(sub, tokens, admin);
-                    return false;
+                    break;
+                case "project":
+                    HandleProject(sub, tokens, admin);
+                    break;
+                case "audit":
+                    HandleAudit(sub, tokens, admin);
+                    break;
                 default:
                     Console.Error.WriteLine("未知命令，输入 help 查看全部指令");
-                    return false;
+                    result = "failed";
+                    errorCode = "unknown_op";
+                    break;
             }
         }
         catch (ConsoleCommandException error)
         {
             Console.Error.WriteLine($"错误：{error.Message}");
-            return false;
+            result = "failed";
+            errorCode = "invalid_request";
         }
         catch (RpcException error)
         {
             Console.Error.WriteLine($"错误：{error.Message}");
-            return false;
+            result = "failed";
+            errorCode = ProtocolConstants.ErrorNames.TryGetValue(error.Code, out var name) ? name : "error";
         }
         catch (Exception error)
         {
             Console.Error.WriteLine($"错误：{error.Message}");
-            return false;
+            result = "failed";
+            errorCode = "internal_error";
         }
+        finally
+        {
+            try
+            {
+                admin.Audit.Write(null, "op.audit", target: opName, result: result,
+                    details: new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["op"] = opName,
+                        ["phase"] = "complete",
+                        ["actorKind"] = "console",
+                        ["checks"] = "console_physical_actor",
+                        ["errorCode"] = errorCode ?? string.Empty
+                    }, actorName: "本机控制台");
+            }
+            catch
+            {
+                // 控制台审计失败不应影响终端使用
+            }
+        }
+        return shouldExit;
     }
 
     // ------------------------------------------------------------- 命令实现
@@ -376,7 +424,9 @@ internal static class ServerConsole
         {
             case "list":
             {
-                var sessions = ((List<object?>)admin.ListSessions()["sessions"]!).Cast<Dictionary<string, object?>>().ToList();
+                var args = Parse(tokens, 2, Array.Empty<string>(), new[] { "--all" });
+                var sessions = ((List<object?>)admin.ListSessions(!args.Flag("--all"))["sessions"]!)
+                    .Cast<Dictionary<string, object?>>().ToList();
                 PrintTable(
                     new[] { "ID", "用户", "类型", "Label", "设备", "有效", "创建时间", "过期时间" },
                     sessions.Select(item => new[]
@@ -602,6 +652,192 @@ internal static class ServerConsole
                 PrintHelp("maintenance");
                 return;
         }
+    }
+
+    // ------------------------------------------------------------- 工程与审计
+
+    private static void HandleProject(string sub, List<string> tokens, AdminService admin)
+    {
+        switch (sub)
+        {
+            case "list":
+            {
+                var rows = admin.Store.Db.Query(
+                    """
+                    SELECT p.id AS id, p.name AS name, p.deleted_at AS deletedAt,
+                           (SELECT COUNT(*) FROM project_members m WHERE m.project_id = p.id) AS memberCount,
+                           (SELECT u.name FROM project_members m JOIN users u ON u.id = m.user_id
+                              WHERE m.project_id = p.id AND m.role = 'owner' LIMIT 1) AS owner
+                    FROM projects p ORDER BY p.updated_at DESC;
+                    """);
+                PrintTable(
+                    new[] { "ID", "名称", "所有者", "成员数", "回收站" },
+                    rows.Select(row => new[]
+                    {
+                        row.GetValueOrDefault("id") as string ?? string.Empty,
+                        row.GetValueOrDefault("name") as string ?? string.Empty,
+                        row.GetValueOrDefault("owner") as string ?? "（无成员：历史共享）",
+                        Convert.ToString(row.GetValueOrDefault("memberCount")) ?? "0",
+                        row.GetValueOrDefault("deletedAt") is null ? "否" : "是"
+                    }));
+                return;
+            }
+            case "members":
+            {
+                var args = Parse(tokens, 2, Array.Empty<string>(), Array.Empty<string>());
+                var text = RequirePositional(args, 0, "project members <project>");
+                var project = ResolveProject(admin, text);
+                var projectId = project.GetValueOrDefault("id") as string ?? string.Empty;
+                PrintTable(
+                    new[] { "用户", "显示名", "访问级别", "加入时间" },
+                    admin.Access.ListMembers(projectId).Select(item => new[]
+                    {
+                        item.GetValueOrDefault("username") as string ?? string.Empty,
+                        item.GetValueOrDefault("displayName") as string ?? string.Empty,
+                        item.GetValueOrDefault("access") as string ?? string.Empty,
+                        item.GetValueOrDefault("createdAt") as string ?? string.Empty
+                    }));
+                return;
+            }
+            case "give":
+                HandleGrant(tokens, admin, 2);
+                return;
+            case "revoke":
+                HandleRevoke(tokens, admin, 2);
+                return;
+            case "permission":
+            {
+                var action = tokens.Count > 2 ? tokens[2].ToLowerInvariant() : string.Empty;
+                if (action == "give") HandleGrant(tokens, admin, 3);
+                else if (action == "revoke") HandleRevoke(tokens, admin, 3);
+                else PrintHelp("project");
+                return;
+            }
+            case "takeown":
+            {
+                var args = Parse(tokens, 2, new[] { "--user" }, new[] { "--yes" });
+                var text = RequirePositional(args, 0, "project takeown <project> [--user <name>] [--yes]");
+                var project = ResolveProject(admin, text);
+                var projectId = project.GetValueOrDefault("id") as string ?? string.Empty;
+                var ownerName = args.Value("--user") ?? EarliestAdminName(admin)
+                    ?? throw new ConsoleCommandException("没有可用的服务器管理员，请用 --user 指定新所有者");
+                var target = admin.Accounts.FindByName(ownerName)
+                             ?? throw new ConsoleCommandException($"用户不存在：{ownerName}");
+                if (!Confirm($"确认把工程「{project.GetValueOrDefault("name")}」的所有权转给 {target.Name}？", args.Flag("--yes")))
+                    return;
+                admin.Access.TakeOwnership(projectId, target.Id);
+                admin.Audit.Write(null, "project.member.takeown", projectId, target.Name,
+                    details: new Dictionary<string, object?>(StringComparer.Ordinal) { ["access"] = "owner" });
+                Console.WriteLine($"已把工程所有权转给 {target.Name}（原 owner 降为可写）");
+                return;
+            }
+            default:
+                PrintHelp("project");
+                return;
+        }
+    }
+
+    private static void HandleGrant(List<string> tokens, AdminService admin, int start)
+    {
+        var args = Parse(tokens, start, new[] { "--access" }, Array.Empty<string>());
+        var spec = "project permission give <project> <user> [--access read|write|owner]";
+        var projectText = RequirePositional(args, 0, spec);
+        var userName = RequirePositional(args, 1, spec);
+        var access = (args.Value("--access") ?? "write").Trim().ToLowerInvariant();
+        if (access is not ("read" or "write" or "owner"))
+        {
+            throw new ConsoleCommandException("--access 只能是 read / write / owner");
+        }
+        var project = ResolveProject(admin, projectText);
+        var projectId = project.GetValueOrDefault("id") as string ?? string.Empty;
+        var user = admin.Accounts.FindByName(userName)
+                   ?? throw new ConsoleCommandException($"用户不存在：{userName}");
+        admin.SetProjectMember(projectId, user.Id, access, null);
+        Console.WriteLine($"已授权 {user.Name} 访问工程「{project.GetValueOrDefault("name")}」，级别 {access}");
+    }
+
+    private static void HandleRevoke(List<string> tokens, AdminService admin, int start)
+    {
+        var args = Parse(tokens, start, Array.Empty<string>(), new[] { "--yes" });
+        var spec = "project permission revoke <project> <user> [--yes]";
+        var projectText = RequirePositional(args, 0, spec);
+        var userName = RequirePositional(args, 1, spec);
+        var project = ResolveProject(admin, projectText);
+        var projectId = project.GetValueOrDefault("id") as string ?? string.Empty;
+        var user = admin.Accounts.FindByName(userName)
+                   ?? throw new ConsoleCommandException($"用户不存在：{userName}");
+        if (!Confirm($"确认撤销 {user.Name} 对工程「{project.GetValueOrDefault("name")}」的访问？", args.Flag("--yes")))
+            return;
+        admin.RemoveProjectMember(projectId, user.Id, null);
+        Console.WriteLine($"已撤销 {user.Name} 对该工程的访问");
+    }
+
+    private static void HandleAudit(string sub, List<string> tokens, AdminService admin)
+    {
+        if (sub != "list")
+        {
+            PrintHelp("audit");
+            return;
+        }
+        var args = Parse(tokens, 2, new[] { "--limit", "--project", "--user", "--action", "--result" }, Array.Empty<string>());
+        int? limit = null;
+        if (args.Value("--limit") is string rawLimit)
+        {
+            if (!int.TryParse(rawLimit, out var parsed))
+            {
+                throw new ConsoleCommandException("--limit 必须是整数");
+            }
+            limit = parsed;
+        }
+        string? projectId = null;
+        if (args.Value("--project") is string projectText)
+        {
+            projectId = ResolveProject(admin, projectText).GetValueOrDefault("id") as string;
+        }
+        string? userId = null;
+        if (args.Value("--user") is string userName)
+        {
+            userId = (admin.Accounts.FindByName(userName)
+                      ?? throw new ConsoleCommandException($"用户不存在：{userName}")).Id;
+        }
+        var result = admin.ListAudit(limit, null, projectId, userId, args.Value("--action"), args.Value("--result"));
+        var logs = (result["logs"] as System.Collections.IEnumerable)
+            ?.Cast<Dictionary<string, object?>>()
+            .ToList() ?? new List<Dictionary<string, object?>>();
+        PrintTable(
+            new[] { "时间", "操作者", "动作", "工程", "目标", "结果", "来源" },
+            logs.Select(item => new[]
+            {
+                item.GetValueOrDefault("at") as string ?? string.Empty,
+                item.GetValueOrDefault("actorName") as string ?? string.Empty,
+                item.GetValueOrDefault("action") as string ?? string.Empty,
+                item.GetValueOrDefault("projectId") as string ?? "-",
+                item.GetValueOrDefault("target") as string ?? string.Empty,
+                item.GetValueOrDefault("result") as string ?? string.Empty,
+                item.GetValueOrDefault("ip") as string ?? "-"
+            }));
+        if (result["hasMore"] is true)
+        {
+            Console.WriteLine("（还有更早的记录：用 --limit 调大或按项目 / 用户过滤）");
+        }
+    }
+
+    private static Dictionary<string, object?> ResolveProject(AdminService admin, string text)
+    {
+        var rows = admin.Store.Db.Query(
+            "SELECT id, name FROM projects WHERE id = $text OR name = $text ORDER BY updated_at DESC;",
+            ("$text", text));
+        if (rows.Count == 0) throw new ConsoleCommandException($"工程不存在：{text}");
+        if (rows.Count > 1) throw new ConsoleCommandException($"工程名称有歧义（{text}），请改用工程 id");
+        return rows[0];
+    }
+
+    private static string? EarliestAdminName(AdminService admin)
+    {
+        var users = admin.Accounts.List()
+            .Where(user => user.Role == OcEditor.Server.Roles.ServerAdminKey && !user.Disabled)
+            .ToList();
+        return users.Count == 0 ? null : users[0].Name;
     }
 
     // ------------------------------------------------------------- 解析 / 输出 helper

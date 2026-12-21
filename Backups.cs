@@ -147,7 +147,13 @@ public sealed class BackupManager : IDisposable
             {
                 throw new RpcException(ProtocolConstants.ErrorIds.RestoreFailed, $"备份不存在：{id}");
             }
-            var source = Path.Combine(_backupDir, id, manifest.GetValueOrDefault("database") as string ?? DbFileName);
+            var databaseName = manifest.GetValueOrDefault("database") as string ?? DbFileName;
+            // 清单里的数据库文件名只允许基名，防止被篡改的 manifest 指向备份目录之外
+            if (databaseName.Length == 0 || Path.GetFileName(databaseName) != databaseName || databaseName.Contains(".."))
+            {
+                throw new RpcException(ProtocolConstants.ErrorIds.RestoreFailed, $"非法的备份清单数据库路径：{id}");
+            }
+            var source = Path.Combine(_backupDir, id, databaseName);
             if (!File.Exists(source))
             {
                 throw new RpcException(ProtocolConstants.ErrorIds.RestoreFailed, $"备份文件缺失：{id}");

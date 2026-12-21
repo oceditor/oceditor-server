@@ -15,6 +15,8 @@ internal sealed class AdminService
     private readonly SessionRegistry _sessions;
     private readonly ServerConfig _config;
     private readonly DateTimeOffset _startedAt;
+    private readonly ProjectAccess _access;
+    private readonly AuditLog _audit;
 
     public AdminService(
         Accounts accounts,
@@ -23,7 +25,9 @@ internal sealed class AdminService
         BackupManager backups,
         SessionRegistry sessions,
         ServerConfig config,
-        DateTimeOffset startedAt)
+        DateTimeOffset startedAt,
+        ProjectAccess access,
+        AuditLog audit)
     {
         _accounts = accounts;
         _roles = roles;
@@ -32,6 +36,8 @@ internal sealed class AdminService
         _sessions = sessions;
         _config = config;
         _startedAt = startedAt;
+        _access = access;
+        _audit = audit;
     }
 
     public Accounts Accounts => _accounts;
@@ -39,6 +45,8 @@ internal sealed class AdminService
     public Store Store => _store;
     public BackupManager Backups => _backups;
     public SessionRegistry Sessions => _sessions;
+    public ProjectAccess Access => _access;
+    public AuditLog Audit => _audit;
 
     // ------------------------------------------------------------- 状态
 
@@ -76,11 +84,63 @@ internal sealed class AdminService
         };
     }
 
+    /// <summary>操作者权限集；null 表示本机控制台（不受角色天花板限制）。</summary>
+    private HashSet<string>? ActorPermissions(string? actorUserId)
+    {
+        if (actorUserId is null) return null;
+        var actor = _accounts.FindById(actorUserId)
+                    ?? throw new RpcException(ProtocolConstants.ErrorIds.Unauthorized, "操作者账号不存在");
+        return new HashSet<string>(_roles.PermissionsForRole(actor.Role), StringComparer.Ordinal);
+    }
+
+    /// <summary>角色天花板：只能授予权限集 ⊆ 自身的角色。</summary>
+    private void EnsureCanGrantRole(string? actorUserId, string role)
+    {
+        var actorPerms = ActorPermissions(actorUserId);
+        if (actorPerms is null) return;
+        foreach (var permission in _roles.PermissionsForRole(role))
+        {
+            if (actorPerms.Contains(permission)) continue;
+            throw new RpcException(ProtocolConstants.ErrorIds.Forbidden,
+                $"不能授予超出自身的角色/权限：{role}",
+                new Dictionary<string, object?>(StringComparer.Ordinal) { ["permission"] = permission });
+        }
+    }
+
+    /// <summary>角色/权限编辑天花板：不能引入自己不具备的权限标识。</summary>
+    private void EnsureCanGrantPermissions(string? actorUserId, IEnumerable<string> permissions)
+    {
+        var actorPerms = ActorPermissions(actorUserId);
+        if (actorPerms is null) return;
+        foreach (var permission in permissions)
+        {
+            if (actorPerms.Contains(permission)) continue;
+            throw new RpcException(ProtocolConstants.ErrorIds.Forbidden,
+                $"不能授予超出自身的权限：{permission}",
+                new Dictionary<string, object?>(StringComparer.Ordinal) { ["permission"] = permission });
+        }
+    }
+
+    /// <summary>不能操作权限集高于/不等于自身的目标账号。</summary>
+    private void EnsureCanManageUser(string? actorUserId, AccountUser target)
+    {
+        var actorPerms = ActorPermissions(actorUserId);
+        if (actorPerms is null) return;
+        foreach (var permission in _roles.PermissionsForRole(target.Role))
+        {
+            if (actorPerms.Contains(permission)) continue;
+            throw new RpcException(ProtocolConstants.ErrorIds.Forbidden,
+                $"不能操作权限高于自身的账号：{target.Name}",
+                new Dictionary<string, object?>(StringComparer.Ordinal) { ["permission"] = permission });
+        }
+    }
+
     public Dictionary<string, object?> CreateUser(
         string name,
         string? displayName,
         string? password,
-        string? role)
+        string? role,
+        string? actorUserId = null)
     {
         var normalized = Accounts.NormalizeName(name ?? string.Empty);
         if (normalized.Length < 2)
@@ -96,6 +156,7 @@ internal sealed class AdminService
         {
             throw new RpcException(ProtocolConstants.ErrorIds.RoleInvalid, $"角色不存在：{finalRole}");
         }
+        EnsureCanGrantRole(actorUserId, finalRole);
         if (password is { Length: > 0 } && password.Length < 8)
         {
             throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest, "密码至少 8 位");
@@ -105,6 +166,10 @@ internal sealed class AdminService
             password is { Length: > 0 } ? password : null,
             role: finalRole,
             displayName: string.IsNullOrWhiteSpace(displayName) ? normalized : displayName);
+        _audit.Write(actorUserId, "admin.user.create", target: normalized, details: new Dictionary<string, object?>
+        {
+            ["role"] = finalRole
+        });
         return MapUser(_accounts.GetUserRow(user.Id)!)!;
     }
 
@@ -122,6 +187,7 @@ internal sealed class AdminService
             throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest,
                 "不能在管理接口中修改自己的账号（请使用账号设置）");
         }
+        EnsureCanManageUser(actorUserId, existing);
         var finalRole = role is null ? null : role.Trim();
         if (finalRole is not null && finalRole.Length == 0)
         {
@@ -131,6 +197,7 @@ internal sealed class AdminService
         {
             throw new RpcException(ProtocolConstants.ErrorIds.RoleInvalid, $"角色不存在：{finalRole}");
         }
+        if (finalRole is not null) EnsureCanGrantRole(actorUserId, finalRole);
         if (displayName is not null && displayName.Trim().Length == 0)
         {
             throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest, "显示名不能为空");
@@ -153,6 +220,20 @@ internal sealed class AdminService
             _accounts.RevokeUserTokens(id);
             _sessions.KickUser(id, null, willDisable ? "账号已被禁用" : "账号角色已变更，请重新登录");
         }
+        if (roleChanged)
+        {
+            _audit.Write(actorUserId, "admin.user.role", target: existing.Name, details: new Dictionary<string, object?>
+            {
+                ["role"] = finalRole
+            });
+        }
+        if (willDisable)
+        {
+            _audit.Write(actorUserId, "admin.user.update", target: existing.Name, details: new Dictionary<string, object?>
+            {
+                ["kind"] = "disable"
+            });
+        }
         return MapUser(_accounts.GetUserRow(id)!)!;
     }
 
@@ -164,14 +245,27 @@ internal sealed class AdminService
         {
             throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest, "不能在管理接口中删除自己的账号");
         }
+        EnsureCanManageUser(actorUserId, existing);
         if (existing.Role == Roles.ServerAdminKey && !existing.Disabled && EnabledServerAdminCount() <= 1)
         {
             throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest,
                 "不能删除最后一个启用中的服务器管理员");
         }
+        // 名下工程转给操作者或最早的管理员，避免出现「无主工程」
+        var fallback = _accounts.List()
+            .FirstOrDefault(user => user.Id != id && user.Role == Roles.ServerAdminKey && !user.Disabled)?.Id
+            ?? (actorUserId == id ? null : actorUserId)
+            ?? _accounts.List().FirstOrDefault(user => user.Id != id && !user.Disabled)?.Id;
+        if (fallback is null && _access.OwnedProjectCount(id) > 0)
+        {
+            throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest,
+                "没有可接收其工程的其他启用账号，无法删除该用户");
+        }
+        _access.ReassignOwnedProjects(id, fallback);
         _accounts.RevokeUserTokens(id);
         _sessions.KickUser(id, null, "账号已被删除");
         _accounts.DeleteUser(id);
+        _audit.Write(actorUserId, "admin.user.delete", target: existing.Name);
     }
 
     public void SetPassword(string id, string newPassword, string? actorUserId)
@@ -183,6 +277,7 @@ internal sealed class AdminService
             throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest,
                 "不能在管理接口中重置自己的密码（请使用账号设置或本机 CLI）");
         }
+        EnsureCanManageUser(actorUserId, existing);
         if (string.IsNullOrEmpty(newPassword) || newPassword.Length < 8)
         {
             throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest, "新密码至少 8 位");
@@ -191,6 +286,7 @@ internal sealed class AdminService
         _accounts.SetPassword(id, newPassword);
         _accounts.RevokeUserTokens(id);
         _sessions.KickUser(id, null, "密码已被管理员重置，请重新登录");
+        _audit.Write(actorUserId, "admin.user.password", target: existing.Name);
     }
 
     private int EnabledServerAdminCount() =>
@@ -205,17 +301,29 @@ internal sealed class AdminService
         string key,
         string? name,
         string? description,
-        List<string>? permissions) =>
-        _roles.CreateRole(key, name, description, permissions ?? new List<string>());
+        List<string>? permissions,
+        string? actorUserId = null)
+    {
+        EnsureCanGrantPermissions(actorUserId, permissions ?? new List<string>());
+        return _roles.CreateRole(key, name, description, permissions ?? new List<string>());
+    }
 
     public Dictionary<string, object?> UpdateRole(
         string key,
         string? name,
         string? description,
-        List<string>? permissions) =>
-        _roles.UpdateRole(key, name, description, permissions);
+        List<string>? permissions,
+        string? actorUserId = null)
+    {
+        if (permissions is not null) EnsureCanGrantPermissions(actorUserId, permissions);
+        return _roles.UpdateRole(key, name, description, permissions);
+    }
 
-    public void DeleteRole(string key) => _roles.DeleteRole(key);
+    public void DeleteRole(string key, string? actorUserId = null)
+    {
+        _ = actorUserId;
+        _roles.DeleteRole(key);
+    }
 
     // ------------------------------------------------------------- 权限标识
 
@@ -232,9 +340,9 @@ internal sealed class AdminService
 
     // ------------------------------------------------------------- 会话与设备
 
-    public Dictionary<string, object?> ListSessions()
+    public Dictionary<string, object?> ListSessions(bool activeOnly = true)
     {
-        var sessions = _accounts.ListTokens().Select(row =>
+        var sessions = _accounts.ListTokens(activeOnly).Select(row =>
         {
             var revokedAt = row.GetValueOrDefault("revokedAt") as string;
             var expiresAt = row.GetValueOrDefault("expiresAt") as string;
@@ -257,7 +365,7 @@ internal sealed class AdminService
         return new Dictionary<string, object?>(StringComparer.Ordinal) { ["sessions"] = sessions };
     }
 
-    public void RevokeSession(string id)
+    public void RevokeSession(string id, string? actorUserId = null)
     {
         var token = _accounts.GetToken(id)
                     ?? throw new RpcException(ProtocolConstants.ErrorIds.NotFound, $"会话不存在：{id}");
@@ -266,8 +374,15 @@ internal sealed class AdminService
         {
             throw new RpcException(ProtocolConstants.ErrorIds.NotFound, $"会话不存在：{id}");
         }
+        var ownerId = token.GetValueOrDefault("user_id") as string;
+        if (!string.IsNullOrEmpty(ownerId))
+        {
+            var owner = _accounts.FindById(ownerId!);
+            if (owner is not null) EnsureCanManageUser(actorUserId, owner);
+        }
         _accounts.RevokeToken(id);
         _sessions.KickToken(id, "会话已被管理员吊销，请重新登录");
+        _audit.Write(actorUserId, "admin.session.revoke", target: id);
     }
 
     public Dictionary<string, object?> ListDevices() =>
@@ -288,14 +403,82 @@ internal sealed class AdminService
             }).ToList()
         };
 
-    public void RevokeDevice(string id)
+    public void RevokeDevice(string id, string? actorUserId = null)
     {
         if (!_accounts.RevokeDevice(id))
         {
             throw new RpcException(ProtocolConstants.ErrorIds.NotFound, $"设备不存在：{id}");
         }
         _sessions.KickDevice(id, "设备已被管理员吊销");
+        _audit.Write(actorUserId, "admin.device.revoke", target: id, details: new Dictionary<string, object?>
+        {
+            ["deviceId"] = id
+        });
     }
+
+    // ------------------------------------------------------------- 工程成员
+
+    public Dictionary<string, object?> ListProjectMembers(string projectId) =>
+        new(StringComparer.Ordinal)
+        {
+            ["members"] = _access.ListMembers(projectId).Cast<object?>().ToList()
+        };
+
+    public Dictionary<string, object?> ListProjectCandidates(string projectId) =>
+        new(StringComparer.Ordinal)
+        {
+            ["users"] = _access.ListCandidates(projectId).Cast<object?>().ToList()
+        };
+
+    public Dictionary<string, object?> SetProjectMember(
+        string projectId,
+        string userId,
+        string access,
+        string? actorUserId)
+    {
+        var target = _accounts.FindById(userId)
+                     ?? throw new RpcException(ProtocolConstants.ErrorIds.NotFound, $"用户不存在：{userId}");
+        if (!ProjectAccess.IsValidRole(access))
+        {
+            throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest,
+                "access 只能是 read / write / owner");
+        }
+        var before = _access.MemberRole(projectId, userId);
+        _access.SetMember(projectId, userId, access);
+        _audit.Write(
+            actorUserId,
+            access == ProjectAccess.Owner ? "project.member.takeown" : "project.member.grant",
+            projectId,
+            target.Name,
+            details: new Dictionary<string, object?> { ["access"] = access });
+        _ = before;
+        return new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["members"] = _access.ListMembers(projectId).Cast<object?>().ToList()
+        };
+    }
+
+    public Dictionary<string, object?> RemoveProjectMember(string projectId, string userId, string? actorUserId)
+    {
+        var target = _accounts.FindById(userId);
+        _access.RemoveMember(projectId, userId);
+        _audit.Write(actorUserId, "project.member.revoke", projectId, target?.Name ?? userId);
+        return new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["members"] = _access.ListMembers(projectId).Cast<object?>().ToList()
+        };
+    }
+
+    // ------------------------------------------------------------- 审计日志
+
+    public Dictionary<string, object?> ListAudit(
+        int? limit,
+        string? before,
+        string? projectId,
+        string? userId,
+        string? action,
+        string? result) =>
+        _audit.List(limit ?? 50, before, projectId, userId, action, result);
 
     // ------------------------------------------------------------- 邀请码
 
@@ -319,13 +502,14 @@ internal sealed class AdminService
         return new Dictionary<string, object?>(StringComparer.Ordinal) { ["invites"] = invites };
     }
 
-    public Dictionary<string, object?> CreateInvite(string role, int? ttlHours)
+    public Dictionary<string, object?> CreateInvite(string role, int? ttlHours, string? actorUserId = null)
     {
         var finalRole = (role ?? string.Empty).Trim();
         if (finalRole.Length == 0 || !_roles.RoleExists(finalRole))
         {
             throw new RpcException(ProtocolConstants.ErrorIds.RoleInvalid, $"角色不存在：{finalRole}");
         }
+        EnsureCanGrantRole(actorUserId, finalRole);
         var hours = ttlHours ?? 168;
         if (hours < 1 || hours > 720)
         {
@@ -359,12 +543,16 @@ internal sealed class AdminService
 
     // ------------------------------------------------------------- 备份（控制台复用）
 
-    public Dictionary<string, object?> RestoreBackup(string id)
+    public Dictionary<string, object?> RestoreBackup(string id, string? actorUserId = null)
     {
         try
         {
             var preRestore = _backups.Create("pre-restore");
             var restored = _backups.ApplyRestore(id);
+            // 鉴权世代号位于数据库之外且不可回滚：还原后递增，让备份里的旧令牌/旧会话全部失效
+            _accounts.IncrementAuthEpoch();
+            _sessions.KickAll("备份已还原，请重新登录");
+            _audit.Write(actorUserId, "backup.restore", target: id);
             return new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["restored"] = restored,

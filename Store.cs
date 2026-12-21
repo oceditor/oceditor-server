@@ -241,8 +241,8 @@ public sealed class Store : IDisposable
             if (string.IsNullOrEmpty(relPath)) continue;
             try
             {
-                var path = Path.Combine(_db.AssetsDir, relPath);
-                if (File.Exists(path)) File.Delete(path);
+                var path = ResolveAssetPath(relPath!);
+                if (path is not null && File.Exists(path)) File.Delete(path);
             }
             catch
             {
@@ -1192,6 +1192,23 @@ public sealed class Store : IDisposable
         return meta;
     }
 
+    private static readonly System.Text.RegularExpressions.Regex Sha256Pattern =
+        new("^[a-f0-9]{64}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>把数据库中的 rel_path 解析为 assets 目录内路径；任何越界或非内容寻址格式一律拒绝。</summary>
+    private string? ResolveAssetPath(string relPath)
+    {
+        if (string.IsNullOrEmpty(relPath)) return null;
+        var normalized = relPath.Replace('\\', '/');
+        var segments = normalized.Split('/');
+        if (segments.Length != 2) return null;
+        if (!Sha256Pattern.IsMatch(segments[1])) return null;
+        if (segments[0] != segments[1][..2]) return null;
+        var root = Path.GetFullPath(_db.AssetsDir + Path.DirectorySeparatorChar);
+        var full = Path.GetFullPath(Path.Combine(_db.AssetsDir, segments[0], segments[1]));
+        return full.StartsWith(root, StringComparison.OrdinalIgnoreCase) ? full : null;
+    }
+
     public (Dictionary<string, object?> Meta, byte[] Bytes) ReadAssetFile(string projectId, string assetId)
     {
         var row = First(_db.Query(
@@ -1199,7 +1216,8 @@ public sealed class Store : IDisposable
             ("$projectId", projectId), ("$id", assetId))) ??
             throw new RpcException(ProtocolConstants.ErrorIds.NotFound, "资产不存在");
         var relPath = RowString(row, "rel_path");
-        var file = Path.Combine(_db.AssetsDir, relPath);
+        var file = ResolveAssetPath(relPath);
+        if (file is null) throw new RpcException(ProtocolConstants.ErrorIds.NotFound, "资产路径非法");
         return (ToAssetMeta(row), File.Exists(file) ? File.ReadAllBytes(file) : Array.Empty<byte>());
     }
 
@@ -1215,8 +1233,8 @@ public sealed class Store : IDisposable
         var result = new List<(Dictionary<string, object?>, byte[])>();
         foreach (var row in rows)
         {
-            var file = Path.Combine(_db.AssetsDir, RowString(row, "rel_path"));
-            if (!File.Exists(file)) continue;
+            var file = ResolveAssetPath(RowString(row, "rel_path"));
+            if (file is null || !File.Exists(file)) continue;
             result.Add((ToAssetMeta(row), File.ReadAllBytes(file)));
         }
         return result;
@@ -1252,8 +1270,8 @@ public sealed class Store : IDisposable
         }
         try
         {
-            var file = Path.Combine(_db.AssetsDir, relPath);
-            if (File.Exists(file)) File.Delete(file);
+            var file = ResolveAssetPath(relPath);
+            if (file is not null && File.Exists(file)) File.Delete(file);
         }
         catch
         {
@@ -1380,17 +1398,46 @@ public sealed class Store : IDisposable
 
         foreach (var (meta, bytes) in assets)
         {
-            var sha256 = meta.GetValueOrDefault("sha256") as string ?? string.Empty;
-            if (sha256.Length < 2) continue;
-            var file = Path.Combine(_db.AssetsDir, Path.Combine(sha256[..2], sha256));
+            // 不信任包内声明的 sha256：按实际字节重算并校验，路径永远由重算后的内容哈希派生
+            var actualSha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+            var declared = meta.GetValueOrDefault("sha256") as string ?? string.Empty;
+            if (declared.Length > 0 && !string.Equals(declared, actualSha, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new RpcException(ProtocolConstants.ErrorIds.InvalidPackage, "资产内容与声明的 sha256 不一致");
+            }
+            meta["sha256"] = actualSha;
+            meta["size"] = (long)bytes.Length;
+            var file = ResolveAssetPath($"{actualSha[..2]}/{actualSha}")
+                       ?? throw new RpcException(ProtocolConstants.ErrorIds.InvalidPackage, "资产路径非法");
             Directory.CreateDirectory(Path.GetDirectoryName(file)!);
             if (!File.Exists(file)) File.WriteAllBytes(file, bytes);
         }
 
         _db.Transaction(() =>
         {
+            // 覆盖导入不得丢失原有成员/所有权：先保存成员行，重建工程后恢复
+            var members = existing
+                ? _db.Query(
+                    "SELECT user_id, role, created_at, updated_at FROM project_members WHERE project_id = $id;",
+                    ("$id", id))
+                : new List<Dictionary<string, object?>>();
             DeleteProjectRows(id);
             InsertProject(project);
+            foreach (var member in members)
+            {
+                var memberUserId = member.GetValueOrDefault("user_id") as string;
+                if (string.IsNullOrEmpty(memberUserId)) continue;
+                _db.Execute(
+                    """
+                    INSERT OR IGNORE INTO project_members (project_id, user_id, role, created_at, updated_at)
+                    VALUES ($project, $user, $role, $createdAt, $updatedAt);
+                    """,
+                    ("$project", id),
+                    ("$user", memberUserId),
+                    ("$role", member.GetValueOrDefault("role") as string ?? "read"),
+                    ("$createdAt", member.GetValueOrDefault("created_at") as string ?? Ids.NowIso()),
+                    ("$updatedAt", member.GetValueOrDefault("updated_at") as string ?? Ids.NowIso()));
+            }
         });
 
         foreach (var old in oldAssets)
@@ -1479,8 +1526,14 @@ public sealed class Store : IDisposable
         {
             if (item is not Dictionary<string, object?> asset) continue;
             var assetId = asset.GetValueOrDefault("id") as string ?? string.Empty;
-            var sha256 = asset.GetValueOrDefault("sha256") as string ?? string.Empty;
-            if (assetId.Length == 0 || sha256.Length < 2) continue;
+            var sha256 = (asset.GetValueOrDefault("sha256") as string ?? string.Empty).ToLowerInvariant();
+            if (assetId.Length == 0) continue;
+            if (!Sha256Pattern.IsMatch(sha256))
+            {
+                throw new RpcException(ProtocolConstants.ErrorIds.InvalidPackage, "资产 sha256 非法");
+            }
+            var mime = asset.GetValueOrDefault("mime") as string ?? "application/octet-stream";
+            if (!AllowedAssetMime.Contains(mime)) mime = "application/octet-stream";
             _db.Execute(
                 """
                 INSERT INTO assets (id, project_id, name, mime, size, sha256, width, height, rel_path, created_at)
@@ -1489,28 +1542,40 @@ public sealed class Store : IDisposable
                 ("$id", assetId),
                 ("$projectId", id),
                 ("$name", asset.GetValueOrDefault("name") as string ?? "asset"),
-                ("$mime", asset.GetValueOrDefault("mime") as string ?? "application/octet-stream"),
+                ("$mime", mime),
                 ("$size", LongOr(asset.GetValueOrDefault("size"), 0L)),
                 ("$sha256", sha256),
                 ("$width", asset.GetValueOrDefault("width")),
                 ("$height", asset.GetValueOrDefault("height")),
-                ("$relPath", Path.Combine(sha256[..2], sha256)),
+                ("$relPath", $"{sha256[..2]}/{sha256}"),
                 ("$createdAt", asset.GetValueOrDefault("createdAt") as string ?? updatedAt));
         }
     }
 
-    /// <summary>与 core export/toMarkdown.ts safeFileName 一致。</summary>
+    private static readonly System.Text.RegularExpressions.Regex WindowsReservedName =
+        new("^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\..*)?$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>与 core export/toMarkdown.ts safeFileName 一致：拒绝 ./..、控制字符、Windows 保留名与尾随点空格。</summary>
     public static string SafeFileName(string input, string fallback)
     {
         var name = System.Text.RegularExpressions.Regex
-            .Replace(input, "[\\\\/:*?\"<>|]", "_");
+            .Replace(input ?? string.Empty, "[\\\\/:*?\"<>|]", "_");
+        name = System.Text.RegularExpressions.Regex
+            .Replace(name, "[\\u0000-\\u001f\\u007f]", string.Empty);
         name = System.Text.RegularExpressions.Regex.Replace(name, "\\s+", " ").Trim();
+        name = name.TrimEnd('.', ' ');
+        if (name.Length == 0 || name == "." || name == ".." || System.Text.RegularExpressions.Regex.IsMatch(name, "^\\.+$"))
+        {
+            return fallback;
+        }
+        if (WindowsReservedName.IsMatch(name)) name = "_" + name;
         return name.Length > 0 ? name : fallback;
     }
 
     // ------------------------------------------------------------------ helpers
 
-    private bool ProjectExists(string id) =>
+    public bool ProjectExists(string id) =>
         _db.Scalar("SELECT 1 FROM projects WHERE id = $id LIMIT 1", ("$id", id)) is not null;
 
     private Dictionary<string, object?> RequireProject(string id) =>

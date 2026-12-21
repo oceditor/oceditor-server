@@ -96,7 +96,7 @@ public static class Export
                         var id = asset.GetValueOrDefault("id") as string ?? string.Empty;
                         if (id.Length == 0) continue;
                         assetUrls[id] = fileById.TryGetValue(id, out var bytes)
-                            ? $"data:{asset.GetValueOrDefault("mime") as string};base64,{Convert.ToBase64String(bytes)}"
+                            ? $"data:{InlineMime(asset.GetValueOrDefault("mime") as string)};base64,{Convert.ToBase64String(bytes)}"
                             : "data:,";
                     }
                 }
@@ -135,6 +135,36 @@ public static class Export
                         ["formats"] = Formats.Select(format => (object?)format).ToList()
                     });
         }
+    }
+
+    /// <summary>HTML 导出内联 data: 的 mime 白名单：仅栅格图片原样保留，其余（含 SVG/HTML）降级为 application/octet-stream。</summary>
+    private static readonly HashSet<string> InlineImageMimes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "image/png", "image/jpeg", "image/webp", "image/gif"
+    };
+
+    private static string InlineMime(string? raw)
+    {
+        var mime = (raw ?? string.Empty).Trim();
+        return InlineImageMimes.Contains(mime) ? mime.ToLowerInvariant() : "application/octet-stream";
+    }
+
+    /// <summary>链接 scheme 白名单：仅 http/https/mailto 与相对地址，其余降级为 #。</summary>
+    private static string SafeLinkHref(string? raw)
+    {
+        var href = (raw ?? string.Empty).Trim();
+        if (href.Length == 0) return "#";
+        if (href.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            href.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+            href.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
+        {
+            return href;
+        }
+        if (System.Text.RegularExpressions.Regex.IsMatch(href, "^[a-z][a-z0-9+.-]*:", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+        {
+            return "#";
+        }
+        return href;
     }
 
     /// <summary>等价 JSON.stringify(value, null, 2)：缩进 2 空格、不排序键、非 ASCII 原样输出、换行统一为 LF。</summary>
@@ -329,7 +359,7 @@ public static class Export
                 "strike" => $"<del>{html}</del>",
                 "underline" => $"<u>{html}</u>",
                 "code" => $"<code>{html}</code>",
-                "link" => $"<a href=\"{EscapeHtml(JsStr(Attr(mark, "href") ?? "#"))}\" rel=\"noreferrer\">{html}</a>",
+                "link" => $"<a href=\"{EscapeHtml(SafeLinkHref(JsStr(Attr(mark, "href") ?? "#")))}\" rel=\"noreferrer\">{html}</a>",
                 _ => html
             };
         }
@@ -1097,36 +1127,80 @@ public static class Export
         return Zip(files);
     }
 
+    private static readonly System.Text.RegularExpressions.Regex WindowsReservedEntry =
+        new("^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\..*)?$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>归档条目名校验：仅允许 manifest.json / project.json / assets/&lt;单级安全文件名&gt;，拒绝路径穿越与保留名。</summary>
+    private static bool IsSafeArchiveEntryName(string name)
+    {
+        if (string.IsNullOrEmpty(name) || name.Length > 255) return false;
+        if (name == "manifest.json" || name == "project.json") return true;
+        if (name.Contains('\\') || name.StartsWith("/", StringComparison.Ordinal)) return false;
+        var parts = name.Split('/');
+        if (parts.Length != 2 || parts[0] != "assets") return false;
+        var file = parts[1];
+        if (file.Length == 0 || file == "." || file == "..") return false;
+        foreach (var ch in file)
+        {
+            if (ch < 0x20 || ch == 0x7f) return false;
+            if ("/:*?\"<>|".Contains(ch)) return false;
+        }
+        if (WindowsReservedEntry.IsMatch(file)) return false;
+        return true;
+    }
+
     /// <summary>解析 .oce 包；结构或版本非法时抛 invalid_package。</summary>
     public static (Dictionary<string, object?> Project, Dictionary<string, object?> Manifest, List<(string Path, byte[] Bytes)> Assets) FromOce(byte[] bytes)
     {
-        using var input = new MemoryStream(bytes);
-        using var archive = new ZipArchive(input, ZipArchiveMode.Read);
         byte[]? manifestBytes = null;
         byte[]? projectBytes = null;
         var assets = new List<(string Path, byte[] Bytes)>();
-        long total = 0;
-
-        foreach (var entry in archive.Entries)
+        long actualTotal = 0;
+        try
         {
-            if (entry.FullName.EndsWith("/", StringComparison.Ordinal)) continue;
-            total += entry.Length;
-            if (total > ProtocolConstants.MaxImportBytes)
+            using var input = new MemoryStream(bytes);
+            using var archive = new ZipArchive(input, ZipArchiveMode.Read);
+            foreach (var entry in archive.Entries)
             {
-                throw new RpcException(ProtocolConstants.ErrorIds.PayloadTooLarge,
-                    "工程包解压后超过大小上限",
-                    new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["maxBytes"] = ProtocolConstants.MaxImportBytes
-                    });
+                if (entry.FullName.EndsWith("/", StringComparison.Ordinal)) continue;
+                if (!IsSafeArchiveEntryName(entry.FullName))
+                {
+                    throw new RpcException(ProtocolConstants.ErrorIds.InvalidPackage,
+                        $"工程包包含非法条目路径：{entry.FullName}");
+                }
+                // 不信任 ZIP 头声明的 Length：按实际解压字节累计并受 64 MiB 上限约束
+                var remaining = ProtocolConstants.MaxImportBytes - actualTotal;
+                if (remaining <= 0)
+                {
+                    throw new RpcException(ProtocolConstants.ErrorIds.PayloadTooLarge,
+                        "工程包解压后超过大小上限",
+                        new Dictionary<string, object?>(StringComparer.Ordinal)
+                        {
+                            ["maxBytes"] = ProtocolConstants.MaxImportBytes
+                        });
+                }
+                if (entry.FullName == "manifest.json")
+                {
+                    manifestBytes = ReadEntry(entry, remaining);
+                    actualTotal += manifestBytes.Length;
+                }
+                else if (entry.FullName == "project.json")
+                {
+                    projectBytes = ReadEntry(entry, remaining);
+                    actualTotal += projectBytes.Length;
+                }
+                else if (entry.FullName.StartsWith("assets/", StringComparison.Ordinal))
+                {
+                    var data = ReadEntry(entry, remaining);
+                    actualTotal += data.Length;
+                    assets.Add((entry.FullName, data));
+                }
             }
-
-            if (entry.FullName == "manifest.json") manifestBytes = ReadEntry(entry);
-            else if (entry.FullName == "project.json") projectBytes = ReadEntry(entry);
-            else if (entry.FullName.StartsWith("assets/", StringComparison.Ordinal) && entry.Length > 0)
-            {
-                assets.Add((entry.FullName, ReadEntry(entry)));
-            }
+        }
+        catch (InvalidDataException)
+        {
+            throw new RpcException(ProtocolConstants.ErrorIds.InvalidPackage, "工程包格式非法");
         }
 
         if (manifestBytes is null || projectBytes is null)
@@ -1185,11 +1259,25 @@ public static class Export
         return string.Empty;
     }
 
-    private static byte[] ReadEntry(ZipArchiveEntry entry)
+    private static byte[] ReadEntry(ZipArchiveEntry entry, long remaining)
     {
         using var stream = entry.Open();
         using var buffer = new MemoryStream();
-        stream.CopyTo(buffer);
+        var chunk = new byte[8192];
+        int read;
+        while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
+        {
+            if (buffer.Length + read > remaining)
+            {
+                throw new RpcException(ProtocolConstants.ErrorIds.PayloadTooLarge,
+                    "工程包解压后超过大小上限",
+                    new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["maxBytes"] = ProtocolConstants.MaxImportBytes
+                    });
+            }
+            buffer.Write(chunk, 0, read);
+        }
         return buffer.ToArray();
     }
 

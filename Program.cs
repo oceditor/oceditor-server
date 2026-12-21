@@ -44,6 +44,12 @@ public sealed class ServerConfig
     public bool AdminOnly { get; private init; }
     /// <summary>本机交互式管理控制台：auto（默认）| on（--console）| off（--no-console）。</summary>
     public string ConsoleMode { get; private init; } = "auto";
+    /// <summary>审计日志保留天数；0 表示不自动清理。</summary>
+    public int AuditRetainDays { get; private init; } = 180;
+    /// <summary>额外允许的 Host 头主机名（逗号分隔，防 DNS rebinding）。</summary>
+    public string[] AllowedHosts { get; private init; } = Array.Empty<string>();
+    /// <summary>额外允许的浏览器 Origin（逗号分隔，如 https://user.github.io）。</summary>
+    public string[] AllowedOrigins { get; private init; } = Array.Empty<string>();
 
     public const string Version = "0.3.0";
     public const int ApiVersion = 2;
@@ -61,6 +67,8 @@ public sealed class ServerConfig
           --port <n>           默认 4318，0 表示随机端口
           --data-dir <path>    数据目录
           --allow-insecure     允许非回环监听且不套 TLS（有明文风险，仅限受信内网；与 --tls-cert 互斥）
+          --allowed-hosts <list>   额外允许的 Host 头主机名（逗号分隔；用于反代/自定义域名）
+          --allowed-origins <list> 额外允许的浏览器 Origin（逗号分隔；用于 GitHub Pages 等跨源 WebUI）
           --tls-cert <path>    服务器证书：.pfx/.p12，或 .pem/.crt（需同时给 --tls-key）
           --tls-key <path>     PEM/CRT 证书的私钥文件
           --tls-cert-password <pwd>  PFX 证书密码（可空；会出现在进程参数里）
@@ -78,6 +86,7 @@ public sealed class ServerConfig
           --backup-dir <path>  备份目录（默认 <data-dir>/backups）
           --backup-interval-hours <n>  定时备份间隔小时（默认 24，正数）
           --backup-retain <n>  自动备份保留份数（默认 7，正整数）
+          --audit-retain-days <n>  审计日志保留天数（默认 180，0 表示不自动清理）
           --debug              叠加更细的诊断输出（帧日志、握手细节、机器可读的 OCEDITOR_READY JSON）
           --help               显示帮助
 
@@ -86,14 +95,15 @@ public sealed class ServerConfig
 
         鉴权说明：
           所有连接（包括本机回环、反向代理转发）都必须通过真实账号登录，
-          不存在任何回环免鉴权或虚拟角色；回环仅决定一次性引导码是否可用。
+          不存在任何回环免鉴权或虚拟角色；bootstrap 仅在“尚未创建任何账号”时可用。
 
         首次启动（空库）：
-          自动创建管理员账号，并打印用户名与随机密码（仅显示一次，请立即保存）。
-          忘记密码时用 --admin-user/--admin-password 重置，不会再回显旧密码。
-          同时仍会打印一次性引导码（30 分钟有效、用后失效，仅本机回环可用），
-          可任选其一：直接用上面的管理员账号登录，或用引导码新建自己的管理员账号。
+          不自动创建账号，仅生成一次性引导码（30 分钟有效、用后失效）并写入仅当前用户可读的
+          <data-dir>/bootstrap-code.txt（交互式 TTY 下同时输出到终端，绝不写日志）。
+          用引导码创建首个服务器管理员后，bootstrap 永久关闭且文件被删除。
+          脚本化部署可用 --admin-user/--admin-password 直接创建或重置管理员（创建后同样永久关闭 bootstrap）。
           也可在服务端本机控制台（oceditor>）执行 user list / user passwd 等管理指令。
+          服务器管理员不再拥有跨工程特权，管理他人工程需使用本机控制台。
 
         非回环访问建议启用 TLS：直接用 --tls-cert/--tls-key 让服务端提供 wss，
         或把 oceditor-server 放在 nginx / frp 等反向代理后面终止 TLS。
@@ -125,6 +135,9 @@ public sealed class ServerConfig
         var tlsGenerateDays = 3650;
         var adminOnly = false;
         var consoleMode = "auto";
+        var auditRetainDays = 180;
+        var allowedHosts = Array.Empty<string>();
+        var allowedOrigins = Array.Empty<string>();
 
         for (var index = 0; index < args.Length; index++)
         {
@@ -136,6 +149,12 @@ public sealed class ServerConfig
                 case "--port": port = int.Parse(Next()); break;
                 case "--data-dir": dataDir = Next(); break;
                 case "--allow-insecure": allowInsecure = true; break;
+                case "--allowed-hosts":
+                    allowedHosts = SplitList(Next());
+                    break;
+                case "--allowed-origins":
+                    allowedOrigins = SplitList(Next()).Select(NormalizeOrigin).Where(item => item.Length > 0).ToArray();
+                    break;
                 case "--new-invite": newInvite = Next(); break;
                 case "--admin-user": adminUser = Next(); break;
                 case "--admin-password": adminPassword = Next(); break;
@@ -172,6 +191,13 @@ public sealed class ServerConfig
                     var value = int.Parse(Next());
                     if (value < 1) throw new ArgumentException("--backup-retain 必须是正整数");
                     backupRetain = value;
+                    break;
+                }
+                case "--audit-retain-days":
+                {
+                    var value = int.Parse(Next());
+                    if (value < 0) throw new ArgumentException("--audit-retain-days 不能为负数");
+                    auditRetainDays = value;
                     break;
                 }
                 case "--help":
@@ -228,7 +254,7 @@ public sealed class ServerConfig
             throw new ArgumentException("--tls-generate 目录不能为空");
         }
         var loopback = host is "127.0.0.1" or "localhost" or "::1";
-        if (!loopback && !allowInsecure && tlsCert is null && string.IsNullOrEmpty(serveWebui))
+        if (!loopback && !allowInsecure && tlsCert is null)
         {
             throw new ArgumentException(
                 $"host={host} 不是回环地址：请用 --tls-cert/--tls-key 启用 TLS，" +
@@ -291,8 +317,26 @@ public sealed class ServerConfig
             TlsGenerateDir = tlsGenerateDir is null ? null : Path.GetFullPath(tlsGenerateDir),
             TlsGenerateHosts = tlsGenerateHosts,
             TlsGenerateDays = tlsGenerateDays,
-            ConsoleMode = consoleMode
+            ConsoleMode = consoleMode,
+            AuditRetainDays = auditRetainDays,
+            AllowedHosts = allowedHosts,
+            AllowedOrigins = allowedOrigins
         };
+    }
+
+    private static string[] SplitList(string raw) =>
+        raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(item => item.Length > 0)
+            .ToArray();
+
+    private static string NormalizeOrigin(string raw)
+    {
+        var text = raw.Trim().TrimEnd('/').ToLowerInvariant();
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https"))
+        {
+            return string.Empty;
+        }
+        return uri.GetLeftPart(UriPartial.Authority).ToLowerInvariant();
     }
 }
 
@@ -314,6 +358,15 @@ internal static class Program
         {
             Console.WriteLine(ServerConfig.Usage);
             return 0;
+        }
+        try
+        {
+            OperationGuard.ValidateStartup();
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error.Message);
+            return 3;
         }
         if (config.TlsGenerateDir is not null)
         {
@@ -344,9 +397,15 @@ internal static class Program
         }
 
         using var store = new Store(config.DataDir);
+        using var auditDb = new AuditDatabase(config.DataDir);
         var accounts = new Accounts(store.Db);
         var roles = new Roles(store.Db);
         roles.EnsureSeed();
+        var projectAccess = new ProjectAccess(store.Db);
+        var audit = new AuditLog(auditDb, store.Db);
+        audit.MigrateLegacy(store.Db);
+        var throttle = new AuthThrottle(store.Db);
+        throttle.Cleanup();
         if (!string.IsNullOrEmpty(config.NewInviteRole))
         {
             if (!roles.RoleExists(config.NewInviteRole))
@@ -360,7 +419,15 @@ internal static class Program
             Console.WriteLine("邀请码一次性有效：客户端「邀请码」方式登录后即失效。");
             return 0;
         }
-        BootstrapAccounts(config, accounts);
+        BootstrapAccounts(config, accounts, audit);
+        // 启动期一次性数据收口：旧设备合并、旧工程归属迁移、审计日志按保留期清理
+        var dedupedDevices = accounts.DedupDevices();
+        if (dedupedDevices > 0) Console.WriteLine($"[acl] 已合并 {dedupedDevices} 条历史重复设备");
+        if (projectAccess.MigrateLegacyOwners())
+        {
+            Console.WriteLine("[acl] 已完成旧工程所有权迁移（无成员行的工程归给最早的服务器管理员）");
+        }
+        audit.Cleanup(config.AuditRetainDays);
         if (config.AdminOnly)
         {
             Console.WriteLine("[auth] 管理员账号已就绪，退出。");
@@ -402,10 +469,10 @@ internal static class Program
         var startedAt = DateTimeOffset.UtcNow;
         var epochBase = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue);
         var sessionRegistry = new SessionRegistry();
-        var admin = new AdminService(accounts, roles, store, backups, sessionRegistry, config, startedAt);
+        var admin = new AdminService(accounts, roles, store, backups, sessionRegistry, config, startedAt, projectAccess, audit);
 
         app.Map("/ws/v2", context =>
-            RpcEndpoint.Handle(context, store, accounts, backups, config, startedAt, epochBase, roles, admin, sessionRegistry));
+            RpcEndpoint.Handle(context, store, accounts, backups, config, startedAt, epochBase, roles, admin, sessionRegistry, projectAccess, audit, throttle));
 
         if (config.ServeWebui is not null)
         {
@@ -434,6 +501,25 @@ internal static class Program
         }
 
         backups.Schedule();
+        // 审计日志每 24 小时清理一次（--audit-retain-days 0 表示关闭）
+        if (config.AuditRetainDays > 0)
+        {
+            _ = Task.Run(async () =>
+            {
+                using var timer = new PeriodicTimer(TimeSpan.FromHours(24));
+                while (await timer.WaitForNextTickAsync())
+                {
+                    try
+                    {
+                        audit.Cleanup(config.AuditRetainDays);
+                    }
+                    catch
+                    {
+                        // 清理失败不影响服务
+                    }
+                }
+            });
+        }
         var consoleEnabled = config.ConsoleMode switch
         {
             "on" => true,
@@ -448,14 +534,17 @@ internal static class Program
         return 0;
     }
 
+    public const string BootstrapCodeFileName = "bootstrap-code.txt";
+
     /// <summary>
-    /// 启动期账号引导。
-    /// - `--admin-user/--admin-password`：脚本化部署的可选捷径；
-    /// - 空库：自动创建管理员并一次性打印用户名与随机密码，同时保留一次性引导码（30 分钟）；
-    /// - 其余情况照常启动，不会有「空库谁都进不来」的死局。
+    /// 启动期账号引导（引导码优先）：
+    /// - `--admin-user/--admin-password`：脚本化部署直接创建/重置管理员，创建后 bootstrap 因已有账号自动永久关闭；
+    /// - 空库：不自动创建管理员，只生成一次性引导码并写入 0600 文件（TTY 下额外输出到终端，绝不写日志）；
+    /// - 已有账号：bootstrap 永久关闭，清理遗留引导码文件。
     /// </summary>
-    private static void BootstrapAccounts(ServerConfig config, Accounts accounts)
+    private static void BootstrapAccounts(ServerConfig config, Accounts accounts, AuditLog audit)
     {
+        var codeFile = Path.Combine(config.DataDir, BootstrapCodeFileName);
         if (!string.IsNullOrEmpty(config.AdminUser) && !string.IsNullOrEmpty(config.AdminPassword))
         {
             var name = Accounts.NormalizeName(config.AdminUser);
@@ -463,32 +552,102 @@ internal static class Program
             if (existing is null)
             {
                 accounts.CreateUser(name, config.AdminPassword, role: "server_admin", displayName: config.AdminUser);
-                Console.WriteLine($"[auth] 已创建管理员账号 {name}");
+                Console.WriteLine($"[auth] 已创建管理员账号 {name}（bootstrap 已永久关闭）");
+                audit.Write(null, "op.audit", target: "admin.users.create", result: "ok",
+                    details: new Dictionary<string, object?> { ["op"] = "admin.users.create", ["phase"] = "admit", ["actorKind"] = "console", ["checks"] = "startup_cli" },
+                    actorName: "本机控制台");
             }
             else
             {
                 accounts.SetPassword(existing.Id, config.AdminPassword);
                 Console.WriteLine($"[auth] 已重置管理员账号 {name} 的密码");
+                audit.Write(null, "op.audit", target: "admin.users.setPassword", result: "ok",
+                    details: new Dictionary<string, object?> { ["op"] = "admin.users.setPassword", ["phase"] = "admit", ["actorKind"] = "console", ["checks"] = "startup_cli" },
+                    actorName: "本机控制台");
             }
+            TryDeleteFile(codeFile);
             return;
         }
 
-        if (accounts.UserCount() > 0) return;
-
-        var adminName = NewAdminName(accounts);
-        var adminPassword = NewRandomPassword();
-        accounts.CreateUser(adminName, adminPassword, role: "server_admin", displayName: adminName);
-        PrintFirstRunAdmin(config, adminName, adminPassword);
+        if (accounts.UserCount() > 0)
+        {
+            TryDeleteFile(codeFile);
+            return;
+        }
 
         var code = accounts.CreateBootstrapCode(TimeSpan.FromMinutes(30));
-        Console.Error.WriteLine(
-            "[auth] 首次启动，另生成了一次性引导码（30 分钟内有效，用后失效，仅本机回环可用）：\n" +
-            $"       BOOTSTRAP-CODE {code}\n" +
-            "       它与上面的管理员账号二选一：\n" +
-            "       1) 直接用上面打印的用户名 / 密码登录（推荐，找回密码见上面的重置命令）；\n" +
-            "       2) 或在客户端「引导码」方式里用它新建一个你自己的管理员账号；\n" +
-            "       远程使用请先执行 `oceditor-server --data-dir <dir> --new-invite server_admin` 签发邀请码。");
+        var interactive = !Console.IsOutputRedirected && !Console.IsInputRedirected && !WindowsServiceHelpers.IsWindowsService();
+        if (interactive)
+        {
+            Console.WriteLine();
+            Console.WriteLine("  未认领实例：一次性引导码（30 分钟内有效，用后失效；创建首个管理员后 bootstrap 永久关闭）");
+            Console.WriteLine($"    BOOTSTRAP-CODE {code}");
+            Console.WriteLine($"  同时写入仅当前用户可读的 {codeFile}");
+            Console.WriteLine();
+        }
+        try
+        {
+            WriteOwnerOnlyFile(codeFile, code + Environment.NewLine);
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine($"[auth] 无法写入引导码文件：{error.Message}");
+        }
+        Console.WriteLine($"[auth] 存在未认领实例；引导码已写入仅当前用户可读的 {codeFile}（不在日志中打印）。");
         Console.Out.Flush();
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch
+        {
+            // 清理失败不影响启动
+        }
+    }
+
+    /// <summary>写入仅当前用户可读的敏感文件：Unix 0600；Windows 仅保留当前用户 ACL。</summary>
+    private static void WriteOwnerOnlyFile(string path, string content)
+    {
+        var directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+        File.WriteAllText(path, content);
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                var info = new FileInfo(path);
+                var security = info.GetAccessControl();
+                security.SetAccessRuleProtection(true, false);
+                var current = System.Security.Principal.WindowsIdentity.GetCurrent().User;
+                if (current is not null)
+                {
+                    security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                        current, System.Security.AccessControl.FileSystemRights.FullControl,
+                        System.Security.AccessControl.AccessControlType.Allow));
+                }
+                info.SetAccessControl(security);
+            }
+            catch
+            {
+                // 文件系统不支持 ACL 时保留默认用户目录权限
+            }
+        }
+        else
+        {
+            try
+            {
+                File.SetUnixFileMode(path,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+            catch
+            {
+                // 忽略不支持 chmod 的文件系统
+            }
+        }
     }
 
     private const string PasswordAlphabet = "abcdefghjkmnpqrstuvwxyz23456789";
@@ -597,8 +756,26 @@ internal sealed class RpcEndpoint
         uint epochBase,
         Roles roles,
         AdminService admin,
-        SessionRegistry sessionRegistry)
+        SessionRegistry sessionRegistry,
+        ProjectAccess projectAccess,
+        AuditLog audit,
+        AuthThrottle throttle)
     {
+        var loopbackPeer = IsLoopbackPeer(context.Connection.RemoteIpAddress);
+        if (!IsAllowedHost(config, loopbackPeer, context.Request.Host.Host))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            context.Response.Headers["X-OCEditor-Error"] = "host_rejected";
+            await context.Response.WriteAsync("Host 不在允许列表内");
+            return;
+        }
+        if (!IsAllowedOrigin(context.Request.Headers.Origin.ToString(), context.Request.Host.Host, config))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            context.Response.Headers["X-OCEditor-Error"] = "origin_rejected";
+            await context.Response.WriteAsync("Origin 不在允许列表内");
+            return;
+        }
         if (!context.WebSockets.IsWebSocketRequest)
         {
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
@@ -623,20 +800,74 @@ internal sealed class RpcEndpoint
             config,
             startedAt,
             epochBase,
-            IsLoopbackPeer(context.Connection.RemoteIpAddress),
+            loopbackPeer,
             roles,
             admin,
-            sessionRegistry);
+            sessionRegistry,
+            projectAccess,
+            audit,
+            throttle,
+            peer,
+            context.Request.IsHttps);
         await session.RunAsync(context.RequestAborted);
         if (config.Debug) Console.Error.WriteLine($"[debug] 连接结束 {peer}");
     }
 
-    /// <summary>对端是否来自本机回环：仅决定一次性引导码入口是否可用，不参与任何鉴权或权限判定。</summary>
+    /// <summary>对端是否来自本机回环（只用于通道安全判定，不再决定 bootstrap 可用性）。</summary>
     private static bool IsLoopbackPeer(System.Net.IPAddress? address)
     {
         if (address is null) return false;
         if (System.Net.IPAddress.IsLoopback(address)) return true;
         return address.IsIPv4MappedToIPv6 && System.Net.IPAddress.IsLoopback(address.MapToIPv4());
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex HostNamePattern =
+        new("^[a-z0-9.-]+$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    private static bool IsLoopbackHostName(string host) =>
+        host is "localhost" or "127.0.0.1" or "::1" or "[::1]" || host.EndsWith(".localhost", StringComparison.Ordinal) ||
+        System.Text.RegularExpressions.Regex.IsMatch(host, "^127(\\.\\d{1,3}){3}$");
+
+    /// <summary>Host 白名单：回环名、任意 IP 字面量、监听主机与 --allowed-hosts；防 DNS rebinding。</summary>
+    private static bool IsAllowedHost(ServerConfig config, bool loopbackPeer, string? rawHost)
+    {
+        var host = (rawHost ?? string.Empty).Trim().ToLowerInvariant().TrimEnd('.');
+        if (host.StartsWith('[') && host.EndsWith(']')) host = host[1..^1];
+        if (host.Length == 0 || !HostNamePattern.IsMatch(host))
+        {
+            // IPv6 字面量包含冒号，单独放行
+            if (!System.Net.IPAddress.TryParse(host, out _)) return false;
+        }
+        if (IsLoopbackHostName(host)) return true;
+        if (System.Net.IPAddress.TryParse(host, out _)) return true;
+        if (string.Equals(host, config.Host, StringComparison.OrdinalIgnoreCase)) return true;
+        if (string.Equals(host, Environment.MachineName, StringComparison.OrdinalIgnoreCase)) return true;
+        if (config.AllowedHosts.Any(item => string.Equals(item.Trim().TrimEnd('.'), host, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+        _ = loopbackPeer;
+        return false;
+    }
+
+    /// <summary>Origin 白名单：无 Origin（非浏览器客户端）放行；浏览器 Origin 必须同主机、回环源或显式 --allowed-origins。</summary>
+    private static bool IsAllowedOrigin(string? originHeader, string? requestHost, ServerConfig config)
+    {
+        if (string.IsNullOrWhiteSpace(originHeader)) return true;
+        var origin = originHeader.Trim().TrimEnd('/').ToLowerInvariant();
+        if (origin == "null") return false;
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https"))
+        {
+            return false;
+        }
+        var normalized = uri.GetLeftPart(UriPartial.Authority).ToLowerInvariant();
+        if (config.AllowedOrigins.Contains(normalized, StringComparer.Ordinal)) return true;
+        var originHost = uri.Host.ToLowerInvariant();
+        if (IsLoopbackHostName(originHost)) return true;
+        var host = (requestHost ?? string.Empty).Trim().ToLowerInvariant();
+        if (host.StartsWith('[') && host.EndsWith(']')) host = host[1..^1];
+        if (host.Length > 0 && string.Equals(originHost, host, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
     }
 }
 
@@ -659,13 +890,42 @@ internal sealed class Session
     private readonly Roles _roles;
     private readonly AdminService _admin;
     private readonly SessionRegistry _registry;
+    private readonly ProjectAccess _access;
+    private readonly AuditLog _audit;
+    private readonly AuthThrottle _throttle;
+    private readonly IdempotencyStore _idempotency;
+    private readonly OperationGuard _guard;
+    private bool _lastResponseWasError;
+    private string? _lastErrorCode;
+
+    private sealed class StreamContext
+    {
+        public uint StreamId { get; init; }
+        public uint OpId { get; init; }
+        public ActorContext Actor { get; init; } = null!;
+        public List<string> Scope { get; init; } = new();
+        public bool Verified { get; set; }
+        public bool IsUpload { get; init; }
+        public uint ReqId { get; init; }
+        public string ProjectId { get; init; } = string.Empty;
+        public uint ConnEpoch { get; init; }
+        public uint NextSeq { get; set; }
+        public DateTimeOffset CreatedAt { get; init; }
+    }
+
+    /// <summary>流上下文表：streamId → (op, actor, scope, verified)，STREAM 每帧校验。</summary>
+    private readonly Dictionary<uint, StreamContext> _streams = new();
+    /// <summary>对端地址，仅用于审计日志的 ip 列。</summary>
+    private readonly string _peer;
     private readonly string _connectionId;
     private readonly DateTimeOffset _startedAt;
     private readonly uint _connEpoch;
     /// <summary>每条连接独立的盐；没有任何可登录凭据时不生成。</summary>
     private readonly byte[]? _authSalt;
-    /// <summary>对端来自本机回环：仅决定一次性引导码入口，不参与任何鉴权或权限判定。</summary>
+    /// <summary>对端来自本机回环（仅用于通道安全判定）。</summary>
     private readonly bool _loopback;
+    /// <summary>是否允许在该通道提交登录凭据：TLS、回环或显式 --allow-insecure。</summary>
+    private readonly bool _credentialChannelAllowed;
     private bool _authenticated;
     private bool _helloSeen;
     /// <summary>当前会话的凭据（账号登录成功后填充）。</summary>
@@ -686,7 +946,12 @@ internal sealed class Session
         bool loopbackPeer,
         Roles roles,
         AdminService admin,
-        SessionRegistry registry)
+        SessionRegistry registry,
+        ProjectAccess access,
+        AuditLog audit,
+        AuthThrottle throttle,
+        string peer,
+        bool isHttps)
     {
         _socket = socket;
         _store = store;
@@ -696,9 +961,16 @@ internal sealed class Session
         _roles = roles;
         _admin = admin;
         _registry = registry;
+        _access = access;
+        _audit = audit;
+        _throttle = throttle;
+        _idempotency = new IdempotencyStore(store.Db);
+        _guard = new OperationGuard(store, accounts, roles, access, audit);
+        _peer = peer;
         _startedAt = startedAt;
         _connEpoch = epochBase + (uint)RandomNumberGenerator.GetInt32(1, 1000);
         _loopback = loopbackPeer;
+        _credentialChannelAllowed = isHttps || loopbackPeer || config.AllowInsecure;
         var hasAccounts = accounts.UserCount() > 0;
         _authSalt = hasAccounts ? RandomNumberGenerator.GetBytes(AuthSaltBytes) : null;
         // 回环不再免鉴权：所有连接都必须通过 auth.login 使用真实账号登录
@@ -719,14 +991,21 @@ internal sealed class Session
             while (_socket.State == WebSocketState.Open)
             {
                 timeout.CancelAfter(ProtocolConstants.IdleTimeoutMs);
-                var message = await ReceiveAsync(timeout.Token);
+                var message = await ReceiveAsync(timeout.Token,
+                    _authenticated ? MaxMessageBytes : ProtocolConstants.PreAuthPayloadMaxBytes + 4096);
                 if (message is null) break;
                 if (!_authenticated && DateTimeOffset.UtcNow > handshakeDeadline)
                 {
                     await CloseAsync(ProtocolConstants.CloseCodes.Unauthorized, "handshake timeout");
                     return;
                 }
-                var frame = FrameCodec.Decode(message);
+                var decodeLimits = new FrameDecodeLimits
+                {
+                    PreAuth = !_authenticated,
+                    AllowJson = _config.Debug,
+                    AllowCompressed = false
+                };
+                var frame = FrameCodec.Decode(message, decodeLimits);
                 if (_config.Debug)
                 {
                     Console.Error.WriteLine(
@@ -737,7 +1016,10 @@ internal sealed class Session
         }
         catch (ProtocolException error)
         {
-            await CloseAsync(ProtocolConstants.CloseCodes.ProtocolError, error.Message);
+            var closeCode = error.Code == "unauthorized"
+                ? ProtocolConstants.CloseCodes.Unauthorized
+                : ProtocolConstants.CloseCodes.ProtocolError;
+            await CloseAsync(closeCode, error.Message);
         }
         catch (WebSocketException)
         {
@@ -749,11 +1031,41 @@ internal sealed class Session
         }
         finally
         {
+            // 断连即回收未完成的上传缓冲与 streamId 生命周期，并写 aborted 审计
+            var abortedUpload = _upload;
+            _upload = null;
+            if (abortedUpload is not null)
+            {
+                try { abortedUpload.Buffer.Dispose(); } catch { }
+                RemoveStreamContext(abortedUpload.StreamId);
+                if (abortedUpload.IdemToken is not null && abortedUpload.IdemKey is not null && abortedUpload.IdemUser is not null)
+                {
+                    try
+                    {
+                        _store.Db.Transaction(() =>
+                            _idempotency.Release(abortedUpload.IdemUser, abortedUpload.IdemKey, abortedUpload.IdemToken));
+                    }
+                    catch
+                    {
+                        // 断连清理阶段忽略幂等占位清理异常
+                    }
+                }
+                try
+                {
+                    _guard.WriteAudit(abortedUpload.Actor, abortedUpload.OpId, abortedUpload.Decision,
+                        "complete", "aborted", "connection_closed");
+                }
+                catch
+                {
+                    // 断连清理阶段忽略审计异常
+                }
+            }
+            _streams.Clear();
             _registry.Unregister(_connectionId);
         }
     }
 
-    private async Task<byte[]?> ReceiveAsync(CancellationToken cancellationToken)
+    private async Task<byte[]?> ReceiveAsync(CancellationToken cancellationToken, int maxBytes = MaxMessageBytes)
     {
         var buffer = new byte[64 * 1024];
         using var stream = new MemoryStream();
@@ -763,13 +1075,49 @@ internal sealed class Session
             if (result.MessageType == WebSocketMessageType.Close) return null;
             if (result.MessageType != WebSocketMessageType.Binary) throw new ProtocolException("只接受二进制帧");
             stream.Write(buffer, 0, result.Count);
-            if (stream.Length > MaxMessageBytes) throw new ProtocolException("帧超过 1 MiB", "payload_too_large");
+            if (stream.Length > maxBytes) throw new ProtocolException("帧超过大小上限", "payload_too_large");
             if (result.EndOfMessage) return stream.ToArray();
+        }
+    }
+
+    private void AuditUnauthorizedFrame(Frame frame)
+    {
+        try
+        {
+            var anon = _guard.BuildAnonymousActor(_peer, false);
+            _guard.WriteAudit(anon, frame.OpId, null, "admit", "denied", "unauthorized", check: "actor");
+        }
+        catch
+        {
+            // 审计失败不改变拒绝结果
         }
     }
 
     private async Task<bool> HandleFrameAsync(Frame frame, CancellationToken cancellationToken)
     {
+        if (!_helloSeen)
+        {
+            if (frame.Type != ProtocolConstants.FrameTypes.Hello)
+            {
+                throw new ProtocolException("必须先发送 HELLO");
+            }
+            if (frame.ConnEpoch != 0)
+            {
+                throw new ProtocolException("HELLO 的 connEpoch 必须为 0");
+            }
+        }
+        else
+        {
+            if (frame.Type == ProtocolConstants.FrameTypes.Hello)
+            {
+                throw new ProtocolException("重复 HELLO");
+            }
+            // P10：严格代际匹配（0 视为迟到/伪造帧，不再豁免）
+            if (frame.ConnEpoch != _connEpoch)
+            {
+                throw new ProtocolException("连接代际不匹配（connEpoch）");
+            }
+        }
         switch (frame.Type)
         {
             case ProtocolConstants.FrameTypes.Hello:
@@ -790,15 +1138,22 @@ internal sealed class Session
                 await CloseAsync(ProtocolConstants.CloseCodes.ServerShutdown, "bye");
                 return false;
             case ProtocolConstants.FrameTypes.Req:
-                // 未认证时只放行 auth.login / auth.bootstrap，其他 op 一律按未认证处理
+                // 未认证时只放行 auth.login / auth.bootstrap，其他 op 一律按未认证处理并写审计
                 if (!_authenticated &&
                     frame.OpId != ProtocolConstants.OpIds.AuthLogin &&
                     frame.OpId != ProtocolConstants.OpIds.AuthBootstrap)
+                {
+                    AuditUnauthorizedFrame(frame);
                     throw new ProtocolException("未认证", "unauthorized");
+                }
                 await HandleRequestAsync(frame, cancellationToken);
                 return true;
             case ProtocolConstants.FrameTypes.Stream:
-                if (!_authenticated) throw new ProtocolException("未认证", "unauthorized");
+                if (!_authenticated)
+                {
+                    AuditUnauthorizedFrame(frame);
+                    throw new ProtocolException("未认证", "unauthorized");
+                }
                 await HandleStreamFrameAsync(frame, cancellationToken);
                 return true;
             default:
@@ -849,14 +1204,15 @@ internal sealed class Session
         };
 
         var methods = new List<object?>();
-        if (hasAccounts)
+        if (hasAccounts && _credentialChannelAllowed)
         {
             methods.Add("password");
             methods.Add("apikey");
             methods.Add("session");
             methods.Add("invite");
         }
-        if (_loopback)
+        // bootstrap 改为能力型：仅当尚未创建任何账号且存在未消费引导码时开放，不再依赖回环地址
+        if (_credentialChannelAllowed && _accounts.IsBootstrapOpen)
         {
             methods.Add("bootstrap");
         }
@@ -882,7 +1238,7 @@ internal sealed class Session
             ["encoding"] = ProtocolConstants.Encodings.Cbor,
             ["compAlg"] = ProtocolConstants.CompressionAlgorithms.None,
             ["compThreshold"] = ProtocolConstants.CompressionDefaultThreshold,
-            ["compMinRatio"] = ProtocolConstants.CompressionDefaultMinRatio,
+            ["compMinRatio"] = Math.Clamp(ProtocolConstants.CompressionDefaultMinRatio, 10, 100),
             // schemaHash 保持数据契约版本（加账号表不改工程数据语义），
             // 让 ≤0.2.0 的客户端继续按旧语义判定；新客户端看 server.contractVersion / dbEpoch。
             ["schemaHash"] = DataContractVersion,
@@ -927,6 +1283,12 @@ internal sealed class Session
         var request = JsonValues.Normalize(Cbor.Decode(frame.Payload)) as Dictionary<string, object?>
                       ?? new Dictionary<string, object?>(StringComparer.Ordinal);
 
+        if (!_credentialChannelAllowed)
+        {
+            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
+                "非安全明文连接禁止提交登录凭据，请改用 wss:// 或本机回环", null, cancellationToken);
+            return;
+        }
         if (_authFailures >= MaxAuthFailures)
         {
             await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.RateLimited,
@@ -935,6 +1297,13 @@ internal sealed class Session
         }
 
         var method = request.GetValueOrDefault("authMethod") as string ?? "password";
+        if (method is not ("password" or "apikey" or "session" or "invite"))
+        {
+            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
+                $"不支持的登录方式：{method}", null, cancellationToken);
+            return;
+        }
+        if (await IsThrottledAsync(frame.ReqId, "method_ip", $"{method}|{_peer}", cancellationToken)) return;
         switch (method)
         {
             case "password":
@@ -944,27 +1313,55 @@ internal sealed class Session
             case "session":
                 await HandleTokenLoginAsync(frame, request, method, cancellationToken);
                 return;
-            case "invite":
-                await HandleInviteLoginAsync(frame, request, cancellationToken);
-                return;
             default:
-                await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
-                    $"不支持的登录方式：{method}", null, cancellationToken);
+                await HandleInviteLoginAsync(frame, request, cancellationToken);
                 return;
         }
     }
 
-    /// <summary>首启引导：仅本机回环 + 一次性引导码，用来创建首个管理员。</summary>
+    /// <summary>持久化退避锁检查：命中时回 rate_limited（带 retryAfterSeconds），不重置计数。</summary>
+    private async Task<bool> IsThrottledAsync(uint reqId, string scope, string key, CancellationToken cancellationToken)
+    {
+        var retry = _throttle.RetryAfter(scope, key);
+        if (retry is null) return false;
+        await SendErrorAsync(reqId, ProtocolConstants.ErrorIds.RateLimited,
+            "登录尝试过于频繁，请稍后再试",
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["retryAfterSeconds"] = (long)Math.Max(1, Math.Ceiling(retry.Value.TotalSeconds))
+            }, cancellationToken);
+        return true;
+    }
+
+    private static string NormalizeDeviceId(object? raw)
+    {
+        if (raw is string text)
+        {
+            var trimmed = text.Trim();
+            if (trimmed.Length is >= 1 and <= 64 &&
+                System.Text.RegularExpressions.Regex.IsMatch(trimmed, "^[A-Za-z0-9_.-]+$"))
+            {
+                return trimmed;
+            }
+        }
+        return Ids.New("dev");
+    }
+
+    /// <summary>
+    /// 首启引导：能力型一次性入口（仅在尚无任何账号 + 引导码有效时开放，不按回环地址判定）。
+    /// 消费引导码、创建首个 server_admin、签发会话、永久关闭 bootstrap 在同一事务内完成。
+    /// </summary>
     private async Task HandleBootstrapAsync(Frame frame, CancellationToken cancellationToken)
     {
         var request = JsonValues.Normalize(Cbor.Decode(frame.Payload)) as Dictionary<string, object?>
                       ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        if (!_loopback)
+        if (!_credentialChannelAllowed)
         {
-            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.Forbidden,
-                "引导码只能在本机回环连接上使用；远程请用邀请码", null, cancellationToken);
+            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
+                "非安全明文连接禁止提交登录凭据，请改用 wss:// 或本机回环", null, cancellationToken);
             return;
         }
+        if (await IsThrottledAsync(frame.ReqId, "method_ip", $"bootstrap|{_peer}", cancellationToken)) return;
         var code = request.GetValueOrDefault("authCode") as string ?? string.Empty;
         var name = request.GetValueOrDefault("authUser") as string ?? string.Empty;
         var password = request.GetValueOrDefault("authPassword") as string ?? string.Empty;
@@ -974,24 +1371,47 @@ internal sealed class Session
                 "用户名至少 2 个字符", null, cancellationToken);
             return;
         }
-        if (!_accounts.TryConsumeBootstrapCode(code))
+        if (password.Length is > 0 and < 8)
         {
-            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
-                "引导码无效或已过期，请查看服务端启动日志里最新的一次性引导码", null, cancellationToken);
+            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
+                "密码至少 8 位", null, cancellationToken);
             return;
         }
         var normalized = Accounts.NormalizeName(name);
-        var user = _accounts.FindByName(normalized)
-                   ?? _accounts.CreateUser(normalized, password.Length > 0 ? password : null,
-                       role: "server_admin", displayName: name);
-        var session = _accounts.IssueSession(
-            user,
-            Ids.New("tok"),
-            deviceId: request.GetValueOrDefault("deviceId") as string ?? Ids.New("dev"),
-            deviceName: request.GetValueOrDefault("deviceName") as string ?? "bootstrap",
-            platform: request.GetValueOrDefault("platform") as string ?? "unknown",
-            clientName: request.GetValueOrDefault("clientName") as string ?? "oceditor",
-            clientVersion: request.GetValueOrDefault("clientVersion") as string ?? string.Empty);
+        AccountSession? session;
+        try
+        {
+            session = _accounts.BootstrapAdmin(
+                code,
+                normalized,
+                name.Trim(),
+                password.Length > 0 ? password : null,
+                NormalizeDeviceId(request.GetValueOrDefault("deviceId")),
+                request.GetValueOrDefault("deviceName") as string ?? "bootstrap",
+                request.GetValueOrDefault("platform") as string ?? "unknown",
+                request.GetValueOrDefault("clientName") as string ?? "oceditor",
+                request.GetValueOrDefault("clientVersion") as string ?? string.Empty);
+        }
+        catch (InvalidOperationException)
+        {
+            session = null;
+        }
+        if (session is null)
+        {
+            await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
+                "引导码无效或已过期（bootstrap 在首个账号创建后永久关闭）", cancellationToken, "bootstrap");
+            return;
+        }
+        _throttle.Reset("method_ip", $"bootstrap|{_peer}");
+        try
+        {
+            var codeFile = Path.Combine(_config.DataDir, "bootstrap-code.txt");
+            if (File.Exists(codeFile)) File.Delete(codeFile);
+        }
+        catch
+        {
+            // 文件清理失败不影响登录
+        }
         await CompleteLoginAsync(frame.ReqId, session, cancellationToken);
     }
 
@@ -1001,44 +1421,62 @@ internal sealed class Session
         CancellationToken cancellationToken)
     {
         var userText = request.GetValueOrDefault("authUser") as string ?? string.Empty;
+        var normalized = Accounts.NormalizeName(userText);
         var proof = request.GetValueOrDefault("authProof") as string ?? string.Empty;
+        if (await IsThrottledAsync(frame.ReqId, "user_ip", $"{normalized}|{_peer}", cancellationToken)) return;
         var user = _accounts.FindByName(userText);
 
-        // 第一段：只要用户盐，让客户端派生；用户不存在也回 unauthorized，避免枚举
+        // 第一段：对不存在/禁用/未设密码用户也返回确定性伪盐与相同响应形状，防用户名枚举
         if (proof.Length == 0)
         {
-            if (user is null || user.Disabled || user.PasswordHash is null || _authSalt is null)
+            string? userSalt = null;
+            if (user is not null && !user.Disabled && user.PasswordHash is not null && _authSalt is not null)
+            {
+                userSalt = Convert.ToBase64String(user.PasswordSalt!);
+            }
+            else if (_authSalt is not null)
+            {
+                userSalt = _accounts.FakePasswordSaltBase64(normalized);
+            }
+            if (userSalt is null)
             {
                 await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
-                    "用户名或密码不正确", cancellationToken);
+                    "用户名或密码不正确", cancellationToken, "password", normalized);
                 return;
             }
             await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["ok"] = true,
                 ["step"] = "challenge",
-                ["userSalt"] = Convert.ToBase64String(user.PasswordSalt!),
+                ["userSalt"] = userSalt,
                 ["passwordIterations"] = (long)Accounts.PasswordIterations,
                 ["iterations"] = (long)AuthIterations
             }, cancellationToken);
             return;
         }
 
-        if (user is null || user.Disabled || user.PasswordHash is null || _authSalt is null)
+        var validUser = user is not null && !user.Disabled && user.PasswordHash is not null && _authSalt is not null;
+        if (!validUser)
         {
+            if (_authSalt is not null)
+            {
+                // 等代价 PBKDF2，避免用响应耗时区分用户是否存在
+                _ = Accounts.ExpectedProofForDigest(_accounts.FakeDigestHex(normalized), _authSalt, AuthIterations);
+            }
             await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
-                "用户名或密码不正确", cancellationToken);
+                "用户名或密码不正确", cancellationToken, "password", normalized);
             return;
         }
-        var expected = Accounts.ExpectedProof(user, _authSalt, AuthIterations);
+        var expected = Accounts.ExpectedProof(user!, _authSalt!, AuthIterations);
         if (!ConstantTimeEquals(proof.ToLowerInvariant(), expected))
         {
             await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
-                "用户名或密码不正确", cancellationToken);
+                "用户名或密码不正确", cancellationToken, "password", normalized);
             return;
         }
-
-        await CompleteLoginAsync(frame.ReqId, IssueSessionFor(user, request), cancellationToken);
+        _throttle.Reset("user_ip", $"{normalized}|{_peer}");
+        _throttle.Reset("method_ip", $"password|{_peer}");
+        await CompleteLoginAsync(frame.ReqId, IssueSessionFor(user!, request), cancellationToken);
     }
 
     private async Task HandleTokenLoginAsync(
@@ -1051,32 +1489,44 @@ internal sealed class Session
             (request.GetValueOrDefault("authKey") as string)
             ?? (request.GetValueOrDefault("sessionToken") as string)
             ?? string.Empty;
+        var deviceId = request.GetValueOrDefault("deviceId") as string;
+        if (method == "session" && string.IsNullOrWhiteSpace(deviceId))
+        {
+            await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.SessionExpired,
+                "会话续期必须携带 deviceId", cancellationToken, method);
+            return;
+        }
         if (!Accounts.TrySplitToken(tokenText, out _, out _))
         {
             await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
-                method == "apikey" ? "API 密钥格式不正确" : "设备令牌格式不正确", cancellationToken);
+                method == "apikey" ? "API 密钥格式不正确" : "设备令牌格式不正确", cancellationToken, method);
             return;
         }
-        var session = _accounts.ValidateToken(tokenText);
+        // 令牌类型必须与登录方式匹配；session 还要求 deviceId 与令牌绑定一致
+        var session = _accounts.ValidateToken(
+            tokenText,
+            method == "apikey" ? "pat" : "session",
+            method == "session" ? deviceId : null);
         if (session is null)
         {
             await FailAuthAsync(frame.ReqId,
                 method == "apikey" ? ProtocolConstants.ErrorIds.Unauthorized : ProtocolConstants.ErrorIds.SessionExpired,
-                method == "apikey" ? "API 密钥无效或已吊销" : "会话已过期或被吊销，请重新登录",
-                cancellationToken);
+                method == "apikey" ? "API 密钥无效或已吊销" : "会话已过期、被吊销或设备不匹配，请重新登录",
+                cancellationToken, method);
             return;
         }
         var userText = request.GetValueOrDefault("authUser") as string ?? string.Empty;
         if (userText.Length > 0 && Accounts.NormalizeName(userText) != session.UserName)
         {
             await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.Unauthorized,
-                "API 密钥不属于该用户名", cancellationToken);
+                "API 密钥不属于该用户名", cancellationToken, method);
             return;
         }
+        _throttle.Reset("method_ip", $"{method}|{_peer}");
         await CompleteLoginAsync(frame.ReqId, session, cancellationToken);
     }
 
-    /// <summary>邀请码入场：密码可选，成功后邀请码立即失效并签发设备令牌。</summary>
+    /// <summary>邀请码入场：仅用于创建新账号；禁止用邀请码顶替已有账号登录，角色只取自邀请记录。</summary>
     private async Task HandleInviteLoginAsync(
         Frame frame,
         Dictionary<string, object?> request,
@@ -1088,28 +1538,42 @@ internal sealed class Session
         if (name.Trim().Length < 2)
         {
             await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
-                "用户名至少 2 个字符", cancellationToken);
+                "用户名至少 2 个字符", cancellationToken, "invite");
+            return;
+        }
+        if (password.Length is > 0 and < 8)
+        {
+            await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
+                "密码至少 8 位", cancellationToken, "invite");
+            return;
+        }
+        var normalized = Accounts.NormalizeName(name);
+        if (_accounts.FindByName(normalized) is not null)
+        {
+            await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
+                "该用户名不可用，请更换用户名", cancellationToken, "invite");
             return;
         }
         var role = _accounts.RedeemInvite(inviteCode);
         if (role is null)
         {
             await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.InviteInvalid,
-                "邀请码无效、已过期或已被使用", cancellationToken);
+                "邀请码无效、已过期或已被使用", cancellationToken, "invite");
             return;
         }
-        var normalized = Accounts.NormalizeName(name);
-        var user = _accounts.FindByName(normalized);
-        if (user is null)
+        AccountUser user;
+        try
         {
             user = _accounts.CreateUser(normalized, password.Length > 0 ? password : null,
                 role: role, displayName: name);
         }
-        else if (password.Length > 0 && user.PasswordHash is null)
+        catch (InvalidOperationException)
         {
-            _accounts.SetPassword(user.Id, password);
-            user = _accounts.FindById(user.Id)!;
+            await FailAuthAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
+                "该用户名不可用，请更换用户名", cancellationToken, "invite");
+            return;
         }
+        _throttle.Reset("method_ip", $"invite|{_peer}");
         await CompleteLoginAsync(frame.ReqId, IssueSessionFor(user, request), cancellationToken);
     }
 
@@ -1117,7 +1581,7 @@ internal sealed class Session
         _accounts.IssueSession(
             user,
             Ids.New("tok"),
-            deviceId: request.GetValueOrDefault("deviceId") as string ?? Ids.New("dev"),
+            deviceId: NormalizeDeviceId(request.GetValueOrDefault("deviceId")),
             deviceName: request.GetValueOrDefault("deviceName") as string ?? "web",
             platform: request.GetValueOrDefault("platform") as string ?? "unknown",
             clientName: request.GetValueOrDefault("clientName") as string ?? "oceditor",
@@ -1129,6 +1593,12 @@ internal sealed class Session
         _session = session;
         _authFailures = 0;
         _registry.Bind(_connectionId, session);
+        _audit.Write(session.UserId, "auth.login", target: session.UserName, ip: _peer,
+            details: new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["role"] = session.Role,
+                ["deviceId"] = session.DeviceId
+            });
         var permissions = _roles.PermissionsForRole(session.Role);
         await SendResultAsync(reqId, new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -1171,9 +1641,23 @@ internal sealed class Session
         }
     }
 
-    private async Task FailAuthAsync(uint reqId, int errorId, string message, CancellationToken cancellationToken)
+    private async Task FailAuthAsync(
+        uint reqId,
+        int errorId,
+        string message,
+        CancellationToken cancellationToken,
+        string? method = null,
+        string? username = null)
     {
+        // 持久化退避：按 (method, IP) 与 (归一化用户名, IP) 双维度计数，重连/重启不清零
+        if (!string.IsNullOrEmpty(method)) _throttle.RecordFailure("method_ip", $"{method}|{_peer}");
+        if (!string.IsNullOrEmpty(username)) _throttle.RecordFailure("user_ip", $"{Accounts.NormalizeName(username!)}|{_peer}");
         _authFailures += 1;
+        _audit.Write(_session?.UserId, "auth.login.failed", result: "failed", ip: _peer,
+            details: new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["reason"] = message
+            });
         await SendErrorAsync(reqId, (ushort)errorId, message, null, cancellationToken);
         if (_authFailures >= MaxAuthFailures)
         {
@@ -1186,82 +1670,531 @@ internal sealed class Session
     {
         var request = JsonValues.Normalize(Cbor.Decode(frame.Payload)) as Dictionary<string, object?>
                       ?? new Dictionary<string, object?>(StringComparer.Ordinal);
+        _lastResponseWasError = false;
+        _lastErrorCode = null;
 
-        if (frame.OpId == ProtocolConstants.OpIds.AuthLogin)
+        // 未知/高位模组 op：经统一闸门拒绝并写审计（不默认放行）
+        if ((frame.OpId & ProtocolConstants.ModOpFlag) != 0 || !ProtocolConstants.OpNames.ContainsKey(frame.OpId))
         {
-            await HandleAuthLoginAsync(frame, cancellationToken);
-            return;
-        }
-        if (frame.OpId == ProtocolConstants.OpIds.AuthBootstrap)
-        {
-            await HandleBootstrapAsync(frame, cancellationToken);
-            return;
-        }
-        if (frame.OpId == ProtocolConstants.OpIds.AuthWhoami)
-        {
-            var current = RequireCurrentUser();
-            var permissions = _roles.PermissionsForRole(current.Role);
-            await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["userId"] = current.Id,
-                ["username"] = current.Name,
-                ["displayName"] = current.DisplayName,
-                ["role"] = current.Role,
-                ["permissions"] = permissions.Select(item => (object?)item).ToList(),
-                ["expiresAt"] = _session?.ExpiresAt ?? string.Empty
-            }, cancellationToken);
-            return;
-        }
-        if (frame.OpId == ProtocolConstants.OpIds.AuthLogout)
-        {
-            if (_session is not null) _accounts.RevokeToken(_session.TokenId);
-            await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["ok"] = true
-            }, cancellationToken);
+            var unknownActor = SafeActorForAudit(frame.OpId, request);
+            var unknownDecision = _guard.Evaluate(unknownActor, frame.OpId, request);
+            try { _guard.WriteAudit(unknownActor, frame.OpId, unknownDecision, "admit", "denied", "unknown_op", check: "op"); } catch { }
+            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.UnknownOp,
+                $"未实现的操作：{frame.OpId}", null, cancellationToken);
             return;
         }
 
-        // 管理类与运维类 op 强制权限校验；其余 op 本次不做访问控制
-        var requiredPermission = Roles.RequiredPermissionOf(frame.OpId);
-        if (requiredPermission is not null)
+        var isAuthOp = frame.OpId is ProtocolConstants.OpIds.AuthLogin or ProtocolConstants.OpIds.AuthBootstrap
+            or ProtocolConstants.OpIds.AuthWhoami or ProtocolConstants.OpIds.AuthLogout;
+        var isIdempotentOp = ProtocolConstants.IdempotentOps.Contains(frame.OpId);
+        var idempotencyKey = request.GetValueOrDefault("idempotencyKey") as string;
+        var trimmedKey = !isIdempotentOp && !isAuthOp && !string.IsNullOrWhiteSpace(idempotencyKey)
+            ? idempotencyKey!.Trim()
+            : null;
+
+        // 幂等去重前置：key 命中即回放，不再三套鉴权、不再执行 handler
+        if (trimmedKey is not null && _session is not null)
         {
-            try
+            if (trimmedKey.Length is < 1 or > 128)
             {
-                EnsurePermission(requiredPermission);
+                await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
+                    "idempotencyKey 长度需为 1~128", null, cancellationToken);
+                return;
             }
-            catch (RpcException error)
+            var existing = _idempotency.FindAny(_session.UserId, trimmedKey);
+            if (existing is not null)
             {
-                await SendErrorAsync(frame.ReqId, error.Code, error.Message, error.Details, cancellationToken);
+                var replayActor = TryBuildAccountActorForReplay();
+                var requestHash = IdempotencyStore.HashRequest(frame.OpId, request);
+                if (existing.OpId != frame.OpId || !string.Equals(existing.RequestHash, requestHash, StringComparison.Ordinal))
+                {
+                    if (replayActor is not null)
+                    {
+                        _guard.WriteReplayAudit(replayActor, frame.OpId, "denied", "invalid_request", "replay_conflict");
+                    }
+                    await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
+                        "幂等键已用于其他请求", null, cancellationToken);
+                    return;
+                }
+                if (existing.StatusCode is null)
+                {
+                    if (replayActor is not null)
+                    {
+                        _guard.WriteReplayAudit(replayActor, frame.OpId, "denied", "invalid_request", "replay_in_flight");
+                    }
+                    await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
+                        "相同幂等键的请求正在处理中", null, cancellationToken);
+                    return;
+                }
+                if (replayActor is not null)
+                {
+                    _guard.WriteReplayAudit(replayActor, frame.OpId, "replayed",
+                        existing.StatusCode == 0 ? null : "cached_error");
+                }
+                await ReplayCachedAsync(frame, existing, cancellationToken);
                 return;
             }
         }
 
-        if (frame.OpId is ProtocolConstants.OpIds.AssetsUpload or ProtocolConstants.OpIds.ImportUpload)
-        {
-            await BeginUploadAsync(frame, request, cancellationToken);
-            return;
-        }
-        if (frame.OpId == ProtocolConstants.OpIds.AssetsDownload)
-        {
-            await SendAssetAsync(frame, request, cancellationToken);
-            return;
-        }
-        if (frame.OpId == ProtocolConstants.OpIds.ExportDownload)
-        {
-            await SendExportAsync(frame, request, cancellationToken);
-            return;
-        }
-
+        ActorContext actor;
         try
         {
-            var result = Dispatch(frame.OpId, request);
-            await SendResultAsync(frame.ReqId, result, cancellationToken);
+            actor = BuildActorForOp(frame.OpId, request);
         }
         catch (RpcException error)
         {
+            var anon = _guard.BuildAnonymousActor(_peer, false);
+            try { _guard.WriteAudit(anon, frame.OpId, null, "admit", "denied", "unauthorized", check: "actor"); } catch { }
             await SendErrorAsync(frame.ReqId, error.Code, error.Message, error.Details, cancellationToken);
+            return;
         }
+
+        var resultKind = ProtocolConstants.OpResultKinds.GetValueOrDefault(frame.OpId, "scalar");
+        var isWrite = !ProtocolConstants.ReadOnlyOps.Contains(frame.OpId);
+
+        // 流式 op（上传/下载）：准入时三套检查 + 登记 StreamContext，STREAM 每帧校验
+        if (frame.OpId is ProtocolConstants.OpIds.AssetsUpload or ProtocolConstants.OpIds.ImportUpload
+            or ProtocolConstants.OpIds.AssetsDownload or ProtocolConstants.OpIds.ExportDownload)
+        {
+            var streamDecision = _guard.Evaluate(actor, frame.OpId, request);
+            if (!streamDecision.Allowed)
+            {
+                await DenyWithAuditAsync(frame, actor, streamDecision, cancellationToken);
+                return;
+            }
+            var streamAdmitted = TryWriteAdmitAudit(frame, actor, streamDecision);
+            if (isWrite && !streamAdmitted)
+            {
+                await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InternalError,
+                    "审计服务不可用，操作已拒绝", null, cancellationToken);
+                return;
+            }
+            if (frame.OpId is ProtocolConstants.OpIds.AssetsUpload or ProtocolConstants.OpIds.ImportUpload)
+            {
+                string? streamClaimToken = null;
+                string? streamClaimHash = null;
+                if (trimmedKey is not null && _session is not null)
+                {
+                    if (!TryClaimStreamIdempotency(frame, request, trimmedKey, out streamClaimToken, out var claim, out var claimOutcome))
+                    {
+                        var replayActor2 = TryBuildAccountActorForReplay();
+                        if (claimOutcome == IdempotencyClaimStatus.Completed && claim?.Entry is not null)
+                        {
+                            if (replayActor2 is not null) _guard.WriteReplayAudit(replayActor2, frame.OpId, "replayed");
+                            await ReplayCachedAsync(frame, claim.Entry, cancellationToken);
+                        }
+                        else
+                        {
+                            var checkName = claimOutcome == IdempotencyClaimStatus.Conflict ? "replay_conflict" : "replay_in_flight";
+                            if (replayActor2 is not null)
+                            {
+                                _guard.WriteReplayAudit(replayActor2, frame.OpId, "denied", "invalid_request", checkName);
+                            }
+                            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
+                                claimOutcome == IdempotencyClaimStatus.Conflict
+                                    ? "幂等键已用于其他请求"
+                                    : "相同幂等键的请求正在处理中", null, cancellationToken);
+                        }
+                        return;
+                    }
+                    streamClaimHash = IdempotencyStore.HashRequest(frame.OpId, request);
+                }
+                await BeginUploadAsync(frame, request, actor, streamDecision, cancellationToken,
+                    trimmedKey, streamClaimToken, streamClaimHash, _session?.UserId);
+                return;
+            }
+            if (frame.OpId == ProtocolConstants.OpIds.AssetsDownload)
+            {
+                await SendAssetAsync(frame, request, actor, streamDecision, cancellationToken);
+            }
+            else
+            {
+                await SendExportAsync(frame, request, actor, streamDecision, cancellationToken);
+            }
+            CompleteAudit(frame.OpId, actor, streamDecision);
+            return;
+        }
+
+        if (!isWrite)
+        {
+            var decision = _guard.Evaluate(actor, frame.OpId, request);
+            if (!decision.Allowed)
+            {
+                await DenyWithAuditAsync(frame, actor, decision, cancellationToken);
+                return;
+            }
+            TryWriteAdmitAudit(frame, actor, decision);
+            try
+            {
+                if (frame.OpId == ProtocolConstants.OpIds.AuthWhoami)
+                {
+                    var current = RequireCurrentUser();
+                    var permissions = _roles.PermissionsForRole(current.Role);
+                    await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["userId"] = current.Id,
+                        ["username"] = current.Name,
+                        ["displayName"] = current.DisplayName,
+                        ["role"] = current.Role,
+                        ["permissions"] = permissions.Select(item => (object?)item).ToList(),
+                        ["expiresAt"] = _session?.ExpiresAt ?? string.Empty
+                    }, cancellationToken, idempotent: isIdempotentOp);
+                    CompleteAudit(frame.OpId, actor, decision);
+                    return;
+                }
+                if (frame.OpId == ProtocolConstants.OpIds.AuthLogin)
+                {
+                    await HandleAuthLoginAsync(frame, cancellationToken);
+                    CompleteAudit(frame.OpId, actor, decision);
+                    return;
+                }
+                var rawResult = Dispatch(frame.OpId, request);
+                var filtered = _guard.ApplyCollectionVisibility(actor, frame.OpId, rawResult, out var resultEmpty);
+                CompleteAudit(frame.OpId, actor, decision, resultEmpty: resultEmpty);
+                await SendResultAsync(frame.ReqId, filtered, cancellationToken, idempotent: isIdempotentOp);
+                return;
+            }
+            catch (RpcException error)
+            {
+                await SendErrorAsync(frame.ReqId, error.Code, error.Message, error.Details, cancellationToken, idempotent: isIdempotentOp);
+                CompleteAudit(frame.OpId, actor, decision);
+                return;
+            }
+            catch
+            {
+                CompleteAudit(frame.OpId, actor, decision, forcedError: "exception");
+                throw;
+            }
+        }
+
+        // 写操作：三套检查、目标解析、业务写入、幂等落库在同一 BEGIN IMMEDIATE 事务 + 行锁内完成
+        var idemKey = trimmedKey;
+        var idemHash = idemKey is null ? null : IdempotencyStore.HashRequest(frame.OpId, request);
+        var claimToken = idemKey is null || _session is null ? null : Ids.New("claim");
+        IdempotencyStore.ClaimResult? claimResult = null;
+        GuardDecision? writeDecision = null;
+        RpcException? writeFailure = null;
+        object? writeResult = null;
+        var auditAdmitFailed = false;
+        using (RowLockManager.Acquire(_guard.BuildLockKeys(actor, frame.OpId, request)))
+        {
+            try
+            {
+                _store.Db.Transaction(() =>
+                {
+                    writeDecision = _guard.Evaluate(actor, frame.OpId, request);
+                    if (!writeDecision.Allowed) return;
+                    try
+                    {
+                        _guard.WriteAudit(actor, frame.OpId, writeDecision, "admit", "allowed", extra: "checked_in_tx");
+                    }
+                    catch (Exception)
+                    {
+                        auditAdmitFailed = true;
+                        return;
+                    }
+                    if (idemKey is not null && claimToken is not null && _session is not null)
+                    {
+                        claimResult = _idempotency.TryClaim(_session.UserId, idemKey, frame.OpId, idemHash!, claimToken);
+                        if (claimResult.Status != IdempotencyClaimStatus.Claimed) return;
+                    }
+                    try
+                    {
+                        if (frame.OpId == ProtocolConstants.OpIds.AuthLogout)
+                        {
+                            if (_session is not null)
+                            {
+                                var logoutUserId = _session.UserId;
+                                var logoutUserName = _session.UserName;
+                                _accounts.RevokeToken(_session.TokenId);
+                                _audit.Write(logoutUserId, "auth.logout", target: logoutUserName, ip: _peer);
+                            }
+                            // A06：logout 后本连接立即失去认证态并解绑注册表，后续业务请求一律拒绝
+                            _registry.Unbind(_connectionId);
+                            _authenticated = false;
+                            _session = null;
+                            writeResult = new Dictionary<string, object?>(StringComparer.Ordinal) { ["ok"] = true };
+                        }
+                        else if (frame.OpId is ProtocolConstants.OpIds.AuthLogin or ProtocolConstants.OpIds.AuthBootstrap)
+                        {
+                            writeResult = null;
+                        }
+                        else
+                        {
+                            writeResult = Dispatch(frame.OpId, request);
+                        }
+                        if (idemKey is not null && claimToken is not null && _session is not null)
+                        {
+                            _idempotency.Complete(_session.UserId, idemKey, claimToken, 0, JsonValues.Stringify(writeResult));
+                        }
+                    }
+                    catch (RpcException error)
+                    {
+                        writeFailure = error;
+                        if (idemKey is not null && claimToken is not null && _session is not null)
+                        {
+                            var envelope = new Dictionary<string, object?>(StringComparer.Ordinal)
+                            {
+                                ["message"] = error.Message,
+                                ["details"] = error.Details
+                            };
+                            _idempotency.Complete(_session.UserId, idemKey, claimToken, error.Code, JsonValues.Stringify(envelope));
+                        }
+                    }
+                });
+            }
+            catch (Exception error)
+            {
+                if (idemKey is not null && claimToken is not null && _session is not null)
+                {
+                    _idempotency.Release(_session.UserId, idemKey, claimToken);
+                }
+                await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InternalError,
+                    $"操作失败：{error.Message}", null, cancellationToken, idempotent: isIdempotentOp);
+                return;
+            }
+        }
+
+        // 并发/竞态占位结果：已完成则回放，IN_FLIGHT/冲突则拒绝且不执行
+        if (claimResult is not null && claimResult.Status != IdempotencyClaimStatus.Claimed)
+        {
+            var replayActor = TryBuildAccountActorForReplay();
+            if (claimResult.Status == IdempotencyClaimStatus.Completed && claimResult.Entry is not null)
+            {
+                if (replayActor is not null) _guard.WriteReplayAudit(replayActor, frame.OpId, "replayed");
+                await ReplayCachedAsync(frame, claimResult.Entry, cancellationToken);
+                return;
+            }
+            var checkName = claimResult.Status == IdempotencyClaimStatus.Conflict ? "replay_conflict" : "replay_in_flight";
+            if (replayActor is not null)
+            {
+                _guard.WriteReplayAudit(replayActor, frame.OpId, "denied", "invalid_request", checkName);
+            }
+            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InvalidRequest,
+                claimResult.Status == IdempotencyClaimStatus.Conflict
+                    ? "幂等键已用于其他请求"
+                    : "相同幂等键的请求正在处理中", null, cancellationToken, idempotent: isIdempotentOp);
+            return;
+        }
+
+        if (auditAdmitFailed)
+        {
+            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InternalError,
+                "审计服务不可用，写操作已拒绝", null, cancellationToken, idempotent: isIdempotentOp);
+            return;
+        }
+        if (writeDecision is not null && !writeDecision.Allowed)
+        {
+            await DenyWithAuditAsync(frame, actor, writeDecision, cancellationToken);
+            return;
+        }
+        if (writeDecision is null)
+        {
+            await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InternalError,
+                "授权检查未完成", null, cancellationToken, idempotent: isIdempotentOp);
+            return;
+        }
+        if (writeFailure is not null)
+        {
+            await SendErrorAsync(frame.ReqId, writeFailure.Code, writeFailure.Message, writeFailure.Details,
+                cancellationToken, idempotent: isIdempotentOp);
+            CompleteAudit(frame.OpId, actor, writeDecision, idempotent: isIdempotentOp);
+            return;
+        }
+
+        if (frame.OpId == ProtocolConstants.OpIds.AuthLogin)
+        {
+            try
+            {
+                await HandleAuthLoginAsync(frame, cancellationToken);
+                CompleteAudit(frame.OpId, actor, writeDecision);
+            }
+            catch
+            {
+                CompleteAudit(frame.OpId, actor, writeDecision, forcedError: "exception");
+                throw;
+            }
+            return;
+        }
+        if (frame.OpId == ProtocolConstants.OpIds.AuthBootstrap)
+        {
+            try
+            {
+                await HandleBootstrapAsync(frame, cancellationToken);
+                CompleteAudit(frame.OpId, actor, writeDecision);
+            }
+            catch
+            {
+                CompleteAudit(frame.OpId, actor, writeDecision, forcedError: "exception");
+                throw;
+            }
+            return;
+        }
+
+        var finalResult = _guard.ApplyCollectionVisibility(actor, frame.OpId, writeResult, out var writeEmpty);
+        CompleteAudit(frame.OpId, actor, writeDecision, resultEmpty: writeEmpty, idempotent: isIdempotentOp);
+        await SendResultAsync(frame.ReqId, finalResult, cancellationToken, idempotent: isIdempotentOp);
+    }
+
+    private async Task ReplayCachedAsync(Frame frame, IdempotencyStore.Entry entry, CancellationToken cancellationToken)
+    {
+        if (entry.StatusCode == 0)
+        {
+            var cached = entry.ResponseJson is null ? null : JsonValues.Parse(entry.ResponseJson);
+            await SendResultAsync(frame.ReqId, cached, cancellationToken);
+            return;
+        }
+        var envelope = entry.ResponseJson is null
+            ? null
+            : JsonValues.Parse(entry.ResponseJson) as Dictionary<string, object?>;
+        await SendErrorAsync(frame.ReqId,
+            (ushort)(entry.StatusCode ?? (int)ProtocolConstants.ErrorIds.InternalError),
+            envelope?.GetValueOrDefault("message") as string ?? "请求失败",
+            envelope?.GetValueOrDefault("details"), cancellationToken);
+    }
+
+    private bool TryClaimStreamIdempotency(
+        Frame frame,
+        Dictionary<string, object?> request,
+        string key,
+        out string? claimToken,
+        out IdempotencyStore.ClaimResult? claimResult,
+        out IdempotencyClaimStatus status)
+    {
+        claimToken = null;
+        claimResult = null;
+        status = IdempotencyClaimStatus.InFlight;
+        if (_session is null) return false;
+        var hash = IdempotencyStore.HashRequest(frame.OpId, request);
+        var token = Ids.New("claim");
+        IdempotencyStore.ClaimResult? claim = null;
+        _store.Db.Transaction(() => claim = _idempotency.TryClaim(_session.UserId, key, frame.OpId, hash, token));
+        claimResult = claim;
+        status = claim?.Status ?? IdempotencyClaimStatus.InFlight;
+        if (claim?.Status != IdempotencyClaimStatus.Claimed) return false;
+        claimToken = token;
+        return true;
+    }
+
+    private ActorContext SafeActorForAudit(uint opId, Dictionary<string, object?> request)
+    {
+        try
+        {
+            return BuildActorForOp(opId, request);
+        }
+        catch
+        {
+            return _guard.BuildAnonymousActor(_peer, false);
+        }
+    }
+
+    private ActorContext? TryBuildAccountActorForReplay()
+    {
+        try
+        {
+            var user = RequireCurrentUser();
+            return _guard.BuildAccountActor(user, _peer);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private ActorContext BuildActorForOp(uint opId, Dictionary<string, object?> request)
+    {
+        if (opId == ProtocolConstants.OpIds.AuthLogin)
+        {
+            var method = request.GetValueOrDefault("authMethod") as string ?? "password";
+            if (method == "invite")
+            {
+                var code = request.GetValueOrDefault("authCode") as string ?? string.Empty;
+                return _guard.BuildInviteActor(_accounts.PeekInviteRole(code), _peer);
+            }
+            return _guard.BuildAnonymousActor(_peer, false);
+        }
+        if (opId == ProtocolConstants.OpIds.AuthBootstrap)
+        {
+            return _guard.BuildAnonymousActor(_peer, _credentialChannelAllowed && _accounts.IsBootstrapOpen);
+        }
+        var user = RequireCurrentUser();
+        return _guard.BuildAccountActor(user, _peer);
+    }
+
+    private bool TryWriteAdmitAudit(Frame frame, ActorContext actor, GuardDecision decision)
+    {
+        try
+        {
+            return _guard.WriteAudit(actor, frame.OpId, decision, "admit", "allowed");
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine($"[audit] 写操作准入审计失败，已拒绝执行：{error.Message}");
+            return false;
+        }
+    }
+
+    private async Task DenyWithAuditAsync(Frame frame, ActorContext actor, GuardDecision decision, CancellationToken cancellationToken)
+    {
+        try
+        {
+            _guard.WriteAudit(actor, frame.OpId, decision, "admit", "denied",
+                errorCode: ProtocolConstants.ErrorNames.GetValueOrDefault(decision.ErrorCode, "forbidden"),
+                check: decision.Check);
+        }
+        catch
+        {
+            // 审计不可用时仍拒绝该操作
+        }
+        await SendErrorAsync(frame.ReqId, decision.ErrorCode, decision.Message, decision.Details, cancellationToken);
+    }
+
+    private void CompleteAudit(
+        uint opId,
+        ActorContext actor,
+        GuardDecision? decision,
+        bool? resultEmpty = null,
+        string? forcedError = null,
+        bool idempotent = false)
+    {
+        _ = idempotent;
+        var failed = forcedError is not null || _lastResponseWasError;
+        var result = failed ? "failed" : "ok";
+        var errorCode = forcedError ?? _lastErrorCode;
+        try
+        {
+            _guard.WriteAudit(actor, opId, decision, "complete", result, errorCode, resultEmpty: resultEmpty);
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine($"[audit] 操作结果审计写入失败：{error.Message}");
+        }
+    }
+
+    /// <summary>op → 最低工程访问级别 + 工程 id 来源（来自 ops.yaml opMeta 生成表）；返回 null 表示与工程无关。</summary>
+    private static (string Level, string? ProjectId)? ProjectGuardOf(
+        uint opId,
+        Dictionary<string, object?> payload)
+    {
+        if (!ProtocolConstants.OpProjectGuards.TryGetValue(opId, out var rule)) return null;
+        var level = rule.Access switch
+        {
+            "owner" => ProjectAccess.Owner,
+            "write" => ProjectAccess.Write,
+            _ => ProjectAccess.Read
+        };
+        return (level, ReadProjectField(payload, rule.Field));
+    }
+
+    private static string? ReadProjectField(Dictionary<string, object?> payload, string field)
+    {
+        object? current = payload;
+        foreach (var segment in field.Split('.'))
+        {
+            if (current is not Dictionary<string, object?> map) return null;
+            current = map.GetValueOrDefault(segment);
+        }
+        return current as string;
     }
 
     // ---------------------------------------------------- 资产流式上传 / 下载
@@ -1278,8 +2211,18 @@ internal sealed class Session
         public string Name { get; init; } = "asset";
         public string Mime { get; init; } = string.Empty;
         public bool Overwrite { get; init; }
-        public long? DeclaredSize { get; init; }
+        public long DeclaredSize { get; init; }
         public long MaxBytes { get; init; }
+        public ActorContext Actor { get; init; } = null!;
+        public GuardDecision Decision { get; init; } = null!;
+        public Dictionary<string, object?> InitialPayload { get; init; } = new(StringComparer.Ordinal);
+        public uint Epoch { get; init; }
+        public string? IdemUser { get; init; }
+        public string? IdemKey { get; init; }
+        public string? IdemToken { get; init; }
+        public string? IdemHash { get; init; }
+        public DateTimeOffset StartedAt { get; init; }
+        public DateTimeOffset LastActivityAt { get; set; }
         public MemoryStream Buffer { get; } = new();
         public uint NextSeq { get; set; }
     }
@@ -1288,10 +2231,21 @@ internal sealed class Session
 
     private uint NextStreamId() => (uint)Interlocked.Increment(ref _nextStreamId);
 
+    private void RemoveStreamContext(uint streamId)
+    {
+        _streams.Remove(streamId);
+    }
+
     private async Task BeginUploadAsync(
         Frame frame,
         Dictionary<string, object?> payload,
-        CancellationToken cancellationToken)
+        ActorContext actor,
+        GuardDecision decision,
+        CancellationToken cancellationToken,
+        string? idemKey = null,
+        string? idemToken = null,
+        string? idemHash = null,
+        string? idemUser = null)
     {
         try
         {
@@ -1311,14 +2265,16 @@ internal sealed class Session
                         $"不支持的资产类型：{mime}",
                         new Dictionary<string, object?>(StringComparer.Ordinal) { ["mime"] = mime });
                 }
-                var declaredSize = RequireInteger(payload, "size", required: false);
-                if (declaredSize is > Store.MaxAssetBytes)
+                var declaredSize = RequireInteger(payload, "size", required: true)
+                                   ?? throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest, "size 必填");
+                if (declaredSize < 0 || declaredSize > Store.MaxAssetBytes)
                 {
                     throw new RpcException(ProtocolConstants.ErrorIds.AssetTooLarge,
                         "资产超过大小上限",
                         new Dictionary<string, object?>(StringComparer.Ordinal) { ["maxBytes"] = Store.MaxAssetBytes });
                 }
                 var rawName = payload.GetValueOrDefault("name") as string;
+                var now = DateTimeOffset.UtcNow;
                 session = new UploadSession
                 {
                     ReqId = frame.ReqId,
@@ -1328,15 +2284,26 @@ internal sealed class Session
                     Name = string.IsNullOrWhiteSpace(rawName) ? "asset" : rawName!.Trim(),
                     Mime = mime,
                     DeclaredSize = declaredSize,
-                    MaxBytes = Store.MaxAssetBytes
+                    MaxBytes = Store.MaxAssetBytes,
+                    Actor = actor,
+                    Decision = decision,
+                    InitialPayload = payload,
+                    Epoch = frame.ConnEpoch,
+                    IdemUser = idemUser,
+                    IdemKey = idemKey,
+                    IdemToken = idemToken,
+                    IdemHash = idemHash,
+                    StartedAt = now,
+                    LastActivityAt = now
                 };
             }
             else
             {
-                // import.upload：整包工程，上限为 MAX_IMPORT_BYTES（64 MiB）。
+                // import.upload：整包工程，上限为 MAX_IMPORT_BYTES（64 MiB）；size 强制声明。
                 var projectId = RequireString(payload, "projectId");
-                var declaredSize = RequireInteger(payload, "size", required: false);
-                if (declaredSize is > ProtocolConstants.MaxImportBytes)
+                var declaredSize = RequireInteger(payload, "size", required: true)
+                                   ?? throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest, "size 必填");
+                if (declaredSize < 0 || declaredSize > ProtocolConstants.MaxImportBytes)
                 {
                     throw new RpcException(ProtocolConstants.ErrorIds.PayloadTooLarge,
                         "工程包超过大小上限",
@@ -1345,6 +2312,7 @@ internal sealed class Session
                             ["maxBytes"] = ProtocolConstants.MaxImportBytes
                         });
                 }
+                var now = DateTimeOffset.UtcNow;
                 session = new UploadSession
                 {
                     ReqId = frame.ReqId,
@@ -1353,11 +2321,34 @@ internal sealed class Session
                     ProjectId = projectId,
                     Overwrite = payload.GetValueOrDefault("overwrite") is true,
                     DeclaredSize = declaredSize,
-                    MaxBytes = ProtocolConstants.MaxImportBytes
+                    MaxBytes = ProtocolConstants.MaxImportBytes,
+                    Actor = actor,
+                    Decision = decision,
+                    InitialPayload = payload,
+                    Epoch = frame.ConnEpoch,
+                    IdemUser = idemUser,
+                    IdemKey = idemKey,
+                    IdemToken = idemToken,
+                    IdemHash = idemHash,
+                    StartedAt = now,
+                    LastActivityAt = now
                 };
             }
 
             _upload = session;
+            _streams[session.StreamId] = new StreamContext
+            {
+                StreamId = session.StreamId,
+                OpId = frame.OpId,
+                Actor = actor,
+                Scope = decision.TargetScopes.ToList(),
+                Verified = true,
+                IsUpload = true,
+                ReqId = frame.ReqId,
+                ProjectId = session.ProjectId,
+                ConnEpoch = frame.ConnEpoch,
+                CreatedAt = DateTimeOffset.UtcNow
+            };
             await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["uploadReady"] = true,
@@ -1368,19 +2359,50 @@ internal sealed class Session
         catch (RpcException error)
         {
             await SendErrorAsync(frame.ReqId, error.Code, error.Message, error.Details, cancellationToken);
+            CompleteAudit(frame.OpId, actor, decision);
+            if (idemToken is not null && idemKey is not null && idemUser is not null)
+            {
+                _store.Db.Transaction(() => _idempotency.Release(idemUser, idemKey, idemToken));
+            }
         }
     }
 
     private async Task HandleStreamFrameAsync(Frame frame, CancellationToken cancellationToken)
     {
+        _lastResponseWasError = false;
+        _lastErrorCode = null;
         var upload = _upload;
-        if (upload is null || frame.StreamId != upload.StreamId || frame.Seq != upload.NextSeq)
+        // 每帧按 streamId 查询流上下文表并校验 (op, actor, scope, verified, reqId, projectId, epoch)
+        var hasContext = frame.StreamId is not null &&
+                         _streams.TryGetValue(frame.StreamId.Value, out var streamContext) &&
+                         streamContext.Verified &&
+                         streamContext.IsUpload &&
+                         streamContext.ReqId == upload?.ReqId &&
+                         string.Equals(streamContext.ProjectId, upload?.ProjectId, StringComparison.Ordinal) &&
+                         streamContext.ConnEpoch == upload?.Epoch;
+        if (upload is null || !hasContext || frame.StreamId != upload.StreamId || frame.Seq != upload.NextSeq ||
+            frame.ReqId != upload.ReqId ||
+            (frame.OpId != 0 && frame.OpId != upload.OpId) ||
+            _streams[frame.StreamId!.Value].OpId != upload.OpId ||
+            _streams[frame.StreamId.Value].Actor.UserId != upload.Actor.UserId ||
+            _streams[frame.StreamId.Value].Actor.Kind != upload.Actor.Kind ||
+            !string.Equals(_streams[frame.StreamId.Value].ProjectId, upload.ProjectId, StringComparison.Ordinal))
         {
-            throw new ProtocolException("非法的 STREAM 帧（未知 streamId 或 seq 不连续）");
+            throw new ProtocolException("非法的 STREAM 帧（上下文不匹配、未校验、换项目或 seq 不连续）");
         }
 
         try
         {
+            var now = DateTimeOffset.UtcNow;
+            if (now - upload.LastActivityAt > TimeSpan.FromMilliseconds(ProtocolConstants.StreamIdleTimeoutMs) ||
+                now - upload.StartedAt > TimeSpan.FromMilliseconds(ProtocolConstants.StreamMaxDurationMs))
+            {
+                _upload = null;
+                RemoveStreamContext(upload.StreamId);
+                upload.Buffer.Dispose();
+                throw new RpcException(ProtocolConstants.ErrorIds.InvalidUpload, "上传流超时");
+            }
+            upload.LastActivityAt = now;
             if (upload.Buffer.Length + frame.Payload.Length > upload.MaxBytes)
             {
                 if (upload.OpId == ProtocolConstants.OpIds.ImportUpload)
@@ -1399,26 +2421,69 @@ internal sealed class Session
 
             var bytes = upload.Buffer.ToArray();
             _upload = null;
+            RemoveStreamContext(upload.StreamId);
+            upload.Buffer.Dispose();
+            if (upload.DeclaredSize != bytes.Length)
+            {
+                throw new RpcException(ProtocolConstants.ErrorIds.InvalidUpload, "声明大小与实际内容不一致");
+            }
 
-            object? result;
-            if (upload.OpId == ProtocolConstants.OpIds.ImportUpload)
+            object? result = null;
+            GuardDecision? finalDecision = null;
+            using (RowLockManager.Acquire(_guard.BuildLockKeys(upload.Actor, upload.OpId, upload.InitialPayload)))
             {
-                result = ImportPackage(bytes, upload.ProjectId, upload.Overwrite);
-            }
-            else
-            {
-                if (upload.DeclaredSize is not null && upload.DeclaredSize.Value != bytes.Length)
+                _store.Db.Transaction(() =>
                 {
-                    throw new RpcException(ProtocolConstants.ErrorIds.InvalidUpload, "声明大小与实际内容不一致");
-                }
-                result = _store.PutAsset(upload.ProjectId, upload.Name, upload.Mime, bytes);
+                    finalDecision = _guard.Evaluate(upload.Actor, upload.OpId, upload.InitialPayload);
+                    if (!finalDecision.Allowed)
+                    {
+                        throw new RpcException(finalDecision.ErrorCode, finalDecision.Message, finalDecision.Details);
+                    }
+                    if (upload.OpId == ProtocolConstants.OpIds.ImportUpload)
+                    {
+                        var imported = ImportPackage(bytes, upload.ProjectId, upload.Overwrite);
+                        var importedId = imported.GetValueOrDefault("id") as string ?? upload.ProjectId;
+                        if (_session is not null)
+                        {
+                            _access.AssignOwnerIfUnclaimed(importedId, _session.UserId);
+                            _audit.Write(_session.UserId, "project.import", importedId, ip: _peer,
+                                details: new Dictionary<string, object?>(StringComparer.Ordinal)
+                                {
+                                    ["kind"] = upload.Overwrite ? "overwrite" : "create"
+                                });
+                        }
+                        result = imported;
+                    }
+                    else
+                    {
+                        result = _store.PutAsset(upload.ProjectId, upload.Name, upload.Mime, bytes);
+                    }
+                    if (upload.IdemToken is not null && upload.IdemKey is not null && upload.IdemUser is not null)
+                    {
+                        _idempotency.Complete(upload.IdemUser, upload.IdemKey, upload.IdemToken, 0, JsonValues.Stringify(result));
+                    }
+                });
             }
+            CompleteAudit(upload.OpId, upload.Actor, finalDecision ?? upload.Decision);
             await SendResultAsync(upload.ReqId, result, cancellationToken);
         }
         catch (RpcException error)
         {
             _upload = null;
+            RemoveStreamContext(upload.StreamId);
+            upload.Buffer.Dispose();
+            if (upload.IdemToken is not null && upload.IdemKey is not null && upload.IdemUser is not null)
+            {
+                var envelope = new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["message"] = error.Message,
+                    ["details"] = error.Details
+                };
+                _store.Db.Transaction(() =>
+                    _idempotency.Complete(upload.IdemUser, upload.IdemKey, upload.IdemToken, error.Code, JsonValues.Stringify(envelope)));
+            }
             await SendErrorAsync(upload.ReqId, error.Code, error.Message, error.Details, cancellationToken);
+            CompleteAudit(upload.OpId, upload.Actor, upload.Decision);
         }
     }
 
@@ -1436,12 +2501,18 @@ internal sealed class Session
         }
 
         var (project, _, packageAssets) = Export.FromOce(bytes);
-        if (overwrite) project["id"] = projectId;
-        var id = project.GetValueOrDefault("id") as string ?? string.Empty;
-        if (id.Length == 0)
+        var packageId = project.GetValueOrDefault("id") as string ?? string.Empty;
+        if (packageId.Length == 0)
         {
-            throw new RpcException(ProtocolConstants.ErrorIds.InvalidProject, "工程数据校验失败");
+            throw new RpcException(ProtocolConstants.ErrorIds.InvalidPackage, "工程数据校验失败：缺少 id");
         }
+        // 双 id 一致性：请求 projectId 必须与包内 id 一致，避免 ACL 与落库目标错配
+        if (!string.Equals(packageId, projectId, StringComparison.Ordinal))
+        {
+            throw new RpcException(ProtocolConstants.ErrorIds.InvalidPackage,
+                "工程包内的 id 与请求的 projectId 不一致");
+        }
+        var id = packageId;
 
         var assets = new List<(Dictionary<string, object?> Meta, byte[] Bytes)>();
         if (project.GetValueOrDefault("assetIndex") is List<object?> assetIndex)
@@ -1466,6 +2537,8 @@ internal sealed class Session
     private async Task SendExportAsync(
         Frame frame,
         Dictionary<string, object?> payload,
+        ActorContext actor,
+        GuardDecision decision,
         CancellationToken cancellationToken)
     {
         try
@@ -1483,7 +2556,16 @@ internal sealed class Session
             }
             var project = (Dictionary<string, object?>)_store.GetProject(projectId);
             var (mime, filename, bytes) = Export.Build(project, format, _store.ListAssetFiles(projectId));
-            await SendBinaryAsync(frame, mime, filename, bytes, cancellationToken);
+            if (bytes.Length > ProtocolConstants.MaxExportBytes)
+            {
+                throw new RpcException(ProtocolConstants.ErrorIds.PayloadTooLarge, "导出内容超过大小上限",
+                    new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["maxBytes"] = ProtocolConstants.MaxExportBytes
+                    });
+            }
+            if (_session is not null) _audit.Write(_session.UserId, "project.export", projectId, format, ip: _peer);
+            await SendBinaryAsync(frame, mime, filename, bytes, actor, decision, cancellationToken);
         }
         catch (RpcException error)
         {
@@ -1491,61 +2573,99 @@ internal sealed class Session
         }
     }
 
-    /// <summary>与资产下载相同的 STREAM 序列：先 RES{streamMeta}，再连续分片，末帧 MORE=0。</summary>
+    /// <summary>与资产下载相同的 STREAM 序列：先 RES{streamMeta}，再连续分片，末帧 MORE=0；每帧校验流上下文。</summary>
     private async Task SendBinaryAsync(
         Frame frame,
         string mime,
         string filename,
         byte[] bytes,
+        ActorContext actor,
+        GuardDecision decision,
         CancellationToken cancellationToken)
     {
         var streamId = NextStreamId();
-        await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
+        _streams[streamId] = new StreamContext
         {
-            ["streamMeta"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+            StreamId = streamId,
+            OpId = frame.OpId,
+            Actor = actor,
+            Scope = decision.TargetScopes.ToList(),
+            Verified = true,
+            IsUpload = false,
+            NextSeq = 0,
+            CreatedAt = DateTimeOffset.UtcNow
+        };
+        try
+        {
+            await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
             {
-                ["mime"] = mime,
-                ["filename"] = filename,
-                ["size"] = (long)bytes.Length
-            }
-        }, cancellationToken);
+                ["streamMeta"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["mime"] = mime,
+                    ["filename"] = filename,
+                    ["size"] = (long)bytes.Length
+                }
+            }, cancellationToken);
 
-        var chunkSize = ProtocolConstants.ChunkSize;
-        uint seq = 0;
-        for (var offset = 0; offset < bytes.Length; offset += chunkSize, seq++)
-        {
-            var count = Math.Min(chunkSize, bytes.Length - offset);
-            var chunk = new byte[count];
-            Buffer.BlockCopy(bytes, offset, chunk, 0, count);
-            await SendAsync(new Frame
+            var chunkSize = ProtocolConstants.ChunkSize;
+            uint seq = 0;
+            for (var offset = 0; offset < bytes.Length; offset += chunkSize, seq++)
             {
-                Type = ProtocolConstants.FrameTypes.Stream,
-                ConnEpoch = _connEpoch,
-                ReqId = frame.ReqId,
-                StreamId = streamId,
-                Seq = seq,
-                More = offset + count < bytes.Length,
-                Payload = chunk
-            }, cancellationToken);
-        }
-        if (bytes.Length == 0)
-        {
-            await SendAsync(new Frame
+                var count = Math.Min(chunkSize, bytes.Length - offset);
+                var chunk = new byte[count];
+                Buffer.BlockCopy(bytes, offset, chunk, 0, count);
+                VerifyDownloadFrame(streamId, frame.OpId, actor, seq);
+                await SendAsync(new Frame
+                {
+                    Type = ProtocolConstants.FrameTypes.Stream,
+                    ConnEpoch = _connEpoch,
+                    ReqId = frame.ReqId,
+                    StreamId = streamId,
+                    Seq = seq,
+                    More = offset + count < bytes.Length,
+                    Payload = chunk
+                }, cancellationToken);
+            }
+            if (bytes.Length == 0)
             {
-                Type = ProtocolConstants.FrameTypes.Stream,
-                ConnEpoch = _connEpoch,
-                ReqId = frame.ReqId,
-                StreamId = streamId,
-                Seq = 0,
-                More = false,
-                Payload = Array.Empty<byte>()
-            }, cancellationToken);
+                VerifyDownloadFrame(streamId, frame.OpId, actor, 0);
+                await SendAsync(new Frame
+                {
+                    Type = ProtocolConstants.FrameTypes.Stream,
+                    ConnEpoch = _connEpoch,
+                    ReqId = frame.ReqId,
+                    StreamId = streamId,
+                    Seq = 0,
+                    More = false,
+                    Payload = Array.Empty<byte>()
+                }, cancellationToken);
+            }
         }
+        finally
+        {
+            RemoveStreamContext(streamId);
+        }
+    }
+
+    private void VerifyDownloadFrame(uint streamId, uint opId, ActorContext actor, uint seq)
+    {
+        if (!_streams.TryGetValue(streamId, out var context) ||
+            !context.Verified || context.IsUpload ||
+            context.OpId != opId ||
+            context.Actor.UserId != actor.UserId ||
+            context.Actor.Kind != actor.Kind ||
+            context.NextSeq != seq)
+        {
+            throw new RpcException(ProtocolConstants.ErrorIds.InvalidFrame, "非法或已失效的 STREAM 上下文");
+        }
+        context.NextSeq++;
     }
 
     private async Task SendAssetAsync(
         Frame frame,
         Dictionary<string, object?> payload,
+        ActorContext actor,
+        GuardDecision decision,
         CancellationToken cancellationToken)
     {
         try
@@ -1555,7 +2675,7 @@ internal sealed class Session
             var (meta, bytes) = _store.ReadAssetFile(projectId, assetId);
             var filename = Store.SafeFileName(meta.GetValueOrDefault("name") as string ?? "asset", "asset");
             var mime = meta.GetValueOrDefault("mime") as string ?? "application/octet-stream";
-            await SendBinaryAsync(frame, mime, filename, bytes, cancellationToken);
+            await SendBinaryAsync(frame, mime, filename, bytes, actor, decision, cancellationToken);
         }
         catch (RpcException error)
         {
@@ -1568,7 +2688,21 @@ internal sealed class Session
         switch (opId)
         {
             case ProtocolConstants.OpIds.ProjectsList:
-                return _store.ListProjects(payload.GetValueOrDefault("trash") is true);
+            {
+                var trash = payload.GetValueOrDefault("trash") is true;
+                var rows = _store.ListProjects(trash);
+                var current = RequireCurrentUser();
+                _access.Annotate(rows, current.Id);
+                // 只返回当前用户有成员权限（access != none）的工程；server_admin 不再看到他人工程
+                var visible = rows
+                    .Where(row => (row as Dictionary<string, object?>)?.GetValueOrDefault("access") as string is not (null or ProjectAccess.None))
+                    .ToList();
+                if (!trash) return visible;
+                // 回收站只返回可管理的工程（owner）
+                return visible
+                    .Where(row => (row as Dictionary<string, object?>)?.GetValueOrDefault("access") as string == ProjectAccess.Owner)
+                    .ToList();
+            }
 
             case ProtocolConstants.OpIds.ProjectsCreate:
             {
@@ -1583,11 +2717,27 @@ internal sealed class Session
                     throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest, "name 不能为空");
                 }
                 var description = OptionalString(payload, "description") ?? string.Empty;
-                return _store.CreateProject(name, description);
+                var created = _store.CreateProject(name, description);
+                var current = RequireCurrentUser();
+                var createdId = (created as Dictionary<string, object?>)?.GetValueOrDefault("id") as string;
+                if (!string.IsNullOrEmpty(createdId))
+                {
+                    _access.AssignOwner(createdId!, current.Id);
+                    _audit.Write(current.Id, "project.create", createdId, name, ip: _peer);
+                }
+                return created;
             }
 
             case ProtocolConstants.OpIds.ProjectsGet:
-                return _store.GetProject(RequireString(payload, "id"));
+            {
+                var id = RequireString(payload, "id");
+                var current = RequireCurrentUser();
+                var isAdmin = current.Role == Roles.ServerAdminKey;
+                var access = _access.Ensure(id, current.Id, ProjectAccess.Read, isAdmin);
+                var project = _store.GetProject(id);
+                if (project is Dictionary<string, object?> map) map["access"] = access;
+                return project;
+            }
 
             case ProtocolConstants.OpIds.ProjectsRename:
             {
@@ -1616,12 +2766,24 @@ internal sealed class Session
                 }
                 if (payload.GetValueOrDefault("purge") is true) _store.PurgeProject(id);
                 else _store.DeleteProject(id);
+                if (_session is not null)
+                {
+                    _audit.Write(_session.UserId, "project.delete", id, projectName, ip: _peer,
+                        details: new Dictionary<string, object?>(StringComparer.Ordinal)
+                        {
+                            ["kind"] = payload.GetValueOrDefault("purge") is true ? "purge" : "trash"
+                        });
+                }
                 return null;
             }
 
             case ProtocolConstants.OpIds.ProjectsRestore:
-                _store.RestoreProject(RequireString(payload, "id"));
+            {
+                var id = RequireString(payload, "id");
+                _store.RestoreProject(id);
+                if (_session is not null) _audit.Write(_session.UserId, "project.restore", id, ip: _peer);
                 return null;
+            }
 
             case ProtocolConstants.OpIds.SettingsUpdate:
             {
@@ -1726,38 +2888,32 @@ internal sealed class Session
             case ProtocolConstants.OpIds.BackupsRestore:
             {
                 var id = RequireString(payload, "id");
-                try
-                {
-                    var preRestore = _backups.Create("pre-restore");
-                    var restored = _backups.ApplyRestore(id);
-                    return new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["restored"] = restored,
-                        ["preRestore"] = preRestore
-                    };
-                }
-                catch (RpcException)
-                {
-                    throw;
-                }
-                catch (Exception error)
-                {
-                    throw new RpcException(ProtocolConstants.ErrorIds.RestoreFailed, error.Message);
-                }
+                return _admin.RestoreBackup(id, _session?.UserId);
             }
 
             case ProtocolConstants.OpIds.MaintenanceReport:
             {
                 var projectId = OptionalString(payload, "projectId");
+                var current = RequireCurrentUser();
                 return new MaintenanceService(_store).Report(
-                    string.IsNullOrWhiteSpace(projectId) ? null : projectId);
+                    string.IsNullOrWhiteSpace(projectId) ? null : projectId,
+                    id => _access.Resolve(id, current.Id) != ProjectAccess.None);
             }
 
             case ProtocolConstants.OpIds.MaintenanceRepair:
             {
                 var projectId = RequireString(payload, "projectId");
                 var safeOnly = payload.GetValueOrDefault("safeOnly") is bool flag ? flag : true;
-                return new MaintenanceService(_store).Repair(projectId, safeOnly);
+                var repaired = new MaintenanceService(_store).Repair(projectId, safeOnly);
+                if (_session is not null)
+                {
+                    _audit.Write(_session.UserId, "maintenance.repair", projectId, ip: _peer,
+                        details: new Dictionary<string, object?>(StringComparer.Ordinal)
+                        {
+                            ["kind"] = safeOnly ? "safe" : "all"
+                        });
+                }
+                return repaired;
             }
 
             case ProtocolConstants.OpIds.AdminStatus:
@@ -1771,7 +2927,8 @@ internal sealed class Session
                     AdminService.RequireString(payload, "name"),
                     AdminService.OptionalString(payload, "displayName"),
                     AdminService.OptionalString(payload, "password"),
-                    AdminService.OptionalString(payload, "role"));
+                    AdminService.OptionalString(payload, "role"),
+                    _session?.UserId);
 
             case ProtocolConstants.OpIds.AdminUsersUpdate:
                 return _admin.UpdateUser(
@@ -1800,17 +2957,19 @@ internal sealed class Session
                     RequireString(payload, "key"),
                     AdminService.OptionalString(payload, "name"),
                     AdminService.OptionalString(payload, "description"),
-                    AdminService.OptionalStringList(payload, "permissions") ?? new List<string>());
+                    AdminService.OptionalStringList(payload, "permissions") ?? new List<string>(),
+                    _session?.UserId);
 
             case ProtocolConstants.OpIds.AdminRolesUpdate:
                 return _admin.UpdateRole(
                     RequireString(payload, "key"),
                     AdminService.OptionalString(payload, "name"),
                     AdminService.OptionalString(payload, "description"),
-                    AdminService.OptionalStringList(payload, "permissions"));
+                    AdminService.OptionalStringList(payload, "permissions"),
+                    _session?.UserId);
 
             case ProtocolConstants.OpIds.AdminRolesDelete:
-                _admin.DeleteRole(RequireString(payload, "key"));
+                _admin.DeleteRole(RequireString(payload, "key"), _session?.UserId);
                 return null;
 
             case ProtocolConstants.OpIds.AdminPermissionsList:
@@ -1838,15 +2997,53 @@ internal sealed class Session
                 return _admin.ListSessions();
 
             case ProtocolConstants.OpIds.AdminSessionsRevoke:
-                _admin.RevokeSession(RequireString(payload, "id"));
+                _admin.RevokeSession(RequireString(payload, "id"), _session?.UserId);
                 return null;
 
             case ProtocolConstants.OpIds.AdminDevicesList:
                 return _admin.ListDevices();
 
             case ProtocolConstants.OpIds.AdminDevicesRevoke:
-                _admin.RevokeDevice(RequireString(payload, "id"));
+                _admin.RevokeDevice(RequireString(payload, "id"), _session?.UserId);
                 return null;
+
+            case ProtocolConstants.OpIds.AdminAuditList:
+                return _admin.ListAudit(
+                    AdminService.OptionalInt(payload, "limit"),
+                    OptionalString(payload, "before"),
+                    OptionalString(payload, "projectId"),
+                    OptionalString(payload, "userId"),
+                    OptionalString(payload, "action"),
+                    OptionalString(payload, "result"));
+
+            // ------------------------------------------------- 工程成员与工程日志
+            case ProtocolConstants.OpIds.ProjectsMembersList:
+                return _admin.ListProjectMembers(RequireString(payload, "id"));
+
+            case ProtocolConstants.OpIds.ProjectsMembersCandidates:
+                return _admin.ListProjectCandidates(RequireString(payload, "id"));
+
+            case ProtocolConstants.OpIds.ProjectsMembersSet:
+                return _admin.SetProjectMember(
+                    RequireString(payload, "id"),
+                    RequireString(payload, "userId"),
+                    RequireString(payload, "access"),
+                    _session?.UserId);
+
+            case ProtocolConstants.OpIds.ProjectsMembersRemove:
+                return _admin.RemoveProjectMember(
+                    RequireString(payload, "id"),
+                    RequireString(payload, "userId"),
+                    _session?.UserId);
+
+            case ProtocolConstants.OpIds.ProjectsAuditList:
+                return _admin.ListAudit(
+                    AdminService.OptionalInt(payload, "limit"),
+                    OptionalString(payload, "before"),
+                    RequireString(payload, "id"),
+                    OptionalString(payload, "userId"),
+                    OptionalString(payload, "action"),
+                    OptionalString(payload, "result"));
 
             case ProtocolConstants.OpIds.AdminInvitesList:
                 return _admin.ListInvites();
@@ -1854,7 +3051,8 @@ internal sealed class Session
             case ProtocolConstants.OpIds.AdminInvitesCreate:
                 return _admin.CreateInvite(
                     RequireString(payload, "role"),
-                    AdminService.OptionalInt(payload, "ttlHours"));
+                    AdminService.OptionalInt(payload, "ttlHours"),
+                    _session?.UserId);
 
             case ProtocolConstants.OpIds.AdminInvitesRevoke:
                 _admin.RevokeInvite(RequireString(payload, "id"));
@@ -1922,23 +3120,31 @@ internal sealed class Session
         return number;
     }
 
-    private Task SendResultAsync(uint reqId, object? payload, CancellationToken cancellationToken)
-        => SendAsync(new Frame
+    private Task SendResultAsync(uint reqId, object? payload, CancellationToken cancellationToken, bool idempotent = false)
+    {
+        _lastResponseWasError = false;
+        _lastErrorCode = null;
+        return SendAsync(new Frame
         {
             Type = ProtocolConstants.FrameTypes.Res,
             ConnEpoch = _connEpoch,
             ReqId = reqId,
+            Idempotent = idempotent,
             Payload = Cbor.EncodeStrings(payload)
         }, cancellationToken);
+    }
 
     private Task SendErrorAsync(
         uint reqId,
         ushort statusCode,
         string message,
         object? details,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool idempotent = false)
     {
         var name = ProtocolConstants.ErrorNames.TryGetValue(statusCode, out var value) ? value : "internal_error";
+        _lastResponseWasError = true;
+        _lastErrorCode = name;
         var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["code"] = name,
@@ -1952,6 +3158,7 @@ internal sealed class Session
             ReqId = reqId,
             StatusCode = statusCode,
             HasStatus = true,
+            Idempotent = idempotent,
             Payload = Cbor.EncodeStrings(payload)
         }, cancellationToken);
     }

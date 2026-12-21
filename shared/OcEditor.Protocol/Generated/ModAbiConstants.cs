@@ -25,7 +25,6 @@ public static class ModAbiConstants
             [(1u << 8) | 6u] = "repo.listSnapshots",
             [(1u << 8) | 7u] = "repo.getSnapshot",
             [(1u << 8) | 8u] = "repo.readSearchCache",
-            [(1u << 8) | 9u] = "repo.listBackups",
             [(2u << 8) | 1u] = "repo.createProject",
             [(2u << 8) | 2u] = "repo.renameProject",
             [(2u << 8) | 3u] = "repo.deleteProject",
@@ -70,6 +69,32 @@ public static class ModAbiConstants
             [(12u << 8) | 2u] = "modSql.query",
             [(12u << 8) | 3u] = "modSql.batch",
             [(12u << 8) | 4u] = "modSql.transaction"
+        };
+
+    /// <summary>模组 API → 允许映射的 op（显式逐 API 白名单；禁止映射管理/运维 op）。</summary>
+    public static readonly System.Collections.Generic.IReadOnlyDictionary<uint, string> ApiOps =
+        new System.Collections.Generic.Dictionary<uint, string>
+        {
+            [(1u << 8) | 1u] = "projects.list",
+            [(1u << 8) | 2u] = "projects.get",
+            [(1u << 8) | 3u] = "history.list",
+            [(1u << 8) | 4u] = "history.get",
+            [(1u << 8) | 5u] = "branches.list",
+            [(1u << 8) | 6u] = "snapshots.list",
+            [(1u << 8) | 7u] = "snapshots.get",
+            [(1u << 8) | 8u] = "searchCache.read",
+            [(2u << 8) | 1u] = "projects.create",
+            [(2u << 8) | 2u] = "projects.rename",
+            [(2u << 8) | 3u] = "projects.delete",
+            [(2u << 8) | 4u] = "commit.create",
+            [(2u << 8) | 5u] = "settings.update",
+            [(2u << 8) | 6u] = "branches.create",
+            [(2u << 8) | 7u] = "branches.update",
+            [(2u << 8) | 8u] = "branches.delete",
+            [(2u << 8) | 9u] = "branches.switch",
+            [(2u << 8) | 10u] = "snapshots.create",
+            [(2u << 8) | 11u] = "snapshots.restore",
+            [(7u << 8) | 1u] = "export.download"
         };
 
     public static class Events

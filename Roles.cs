@@ -41,7 +41,8 @@ internal sealed class Roles
         ("operations", "server.backups.read", "查看备份"),
         ("operations", "server.backups.write", "创建/删除备份"),
         ("operations", "server.backups.restore", "还原备份"),
-        ("operations", "server.maintenance.run", "维护报告与修复")
+        ("operations", "server.maintenance.run", "维护报告与修复"),
+        ("operations", "server.audit.read", "查看审计日志")
     };
 
     private static readonly (string Key, string Name, string Description, string[] Permissions)[] BuiltinRoles =
@@ -260,10 +261,9 @@ internal sealed class Roles
     {
         var existing = GetRole(key)
                        ?? throw new RpcException(ProtocolConstants.ErrorIds.NotFound, $"角色不存在：{key}");
-        if (key == ServerAdminKey)
+        if (Convert.ToInt64(existing["builtin"] ?? 0L) != 0)
         {
-            throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest,
-                "服务器管理员角色固定拥有全部内置权限，不可修改");
+            throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest, $"内置角色不可修改：{key}");
         }
         var finalName = string.IsNullOrWhiteSpace(name) ? existing["name"] as string ?? key : name!.Trim();
         var finalDescription = description is null
@@ -320,38 +320,9 @@ internal sealed class Roles
 
     // ------------------------------------------------------------- op 权限映射
 
-    /// <summary>管理类与运维类 op 所需权限标识；其余 op 返回 null（本次不做访问控制）。</summary>
-    public static string? RequiredPermissionOf(uint opId) => opId switch
-    {
-        ProtocolConstants.OpIds.AdminStatus => "server.status.read",
-        ProtocolConstants.OpIds.AdminUsersList => "server.users.read",
-        ProtocolConstants.OpIds.AdminUsersCreate => "server.users.create",
-        ProtocolConstants.OpIds.AdminUsersUpdate => "server.users.update",
-        ProtocolConstants.OpIds.AdminUsersDelete => "server.users.delete",
-        ProtocolConstants.OpIds.AdminUsersSetPassword => "server.users.password",
-        ProtocolConstants.OpIds.AdminRolesList => "server.roles.read",
-        ProtocolConstants.OpIds.AdminRolesCreate => "server.roles.create",
-        ProtocolConstants.OpIds.AdminRolesUpdate => "server.roles.update",
-        ProtocolConstants.OpIds.AdminRolesDelete => "server.roles.delete",
-        ProtocolConstants.OpIds.AdminPermissionsList => "server.permissions.read",
-        ProtocolConstants.OpIds.AdminPermissionsCreate => "server.permissions.create",
-        ProtocolConstants.OpIds.AdminPermissionsUpdate => "server.permissions.update",
-        ProtocolConstants.OpIds.AdminPermissionsDelete => "server.permissions.delete",
-        ProtocolConstants.OpIds.AdminSessionsList => "server.sessions.read",
-        ProtocolConstants.OpIds.AdminSessionsRevoke => "server.sessions.revoke",
-        ProtocolConstants.OpIds.AdminDevicesList => "server.devices.read",
-        ProtocolConstants.OpIds.AdminDevicesRevoke => "server.devices.revoke",
-        ProtocolConstants.OpIds.AdminInvitesList => "server.invites.read",
-        ProtocolConstants.OpIds.AdminInvitesCreate => "server.invites.create",
-        ProtocolConstants.OpIds.AdminInvitesRevoke => "server.invites.revoke",
-        ProtocolConstants.OpIds.BackupsList => "server.backups.read",
-        ProtocolConstants.OpIds.BackupsCreate => "server.backups.write",
-        ProtocolConstants.OpIds.BackupsDelete => "server.backups.write",
-        ProtocolConstants.OpIds.BackupsRestore => "server.backups.restore",
-        ProtocolConstants.OpIds.MaintenanceReport => "server.maintenance.run",
-        ProtocolConstants.OpIds.MaintenanceRepair => "server.maintenance.run",
-        _ => null
-    };
+    /// <summary>op 所需权限标识：全部来自 ops.yaml opMeta 代码生成，未声明映射的 op 由调用方按失败关闭处理。</summary>
+    public static string? RequiredPermissionOf(uint opId) =>
+        ProtocolConstants.OpPermissions.TryGetValue(opId, out var permission) ? permission : null;
 
     // ------------------------------------------------------------- helpers
 

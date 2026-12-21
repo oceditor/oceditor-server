@@ -23,7 +23,9 @@ public static class Cbor
     private const int MajorArray = 4;
     private const int MajorMap = 5;
     private const int MajorTag = 6;
-    private const int MaxDepth = 64;
+    private static int MaxDepth => ProtocolConstants.MaxCborDepth;
+    private static int MaxItems => ProtocolConstants.MaxCborContainerItems;
+    private static int MaxStringBytes => ProtocolConstants.MaxCborStringBytes;
 
     public static byte[] Encode(object? value) => EncodeValue(value, true, 0);
 
@@ -47,6 +49,7 @@ public static class Cbor
             case string text:
                 return EncodeText(text);
             case byte[] bytes:
+                if (bytes.Length > MaxStringBytes) throw new ProtocolException("CBOR 字节串超过长度上限");
                 return Concat(EncodeHead(MajorBytes, (ulong)bytes.Length), bytes);
             case CborObject cborObject:
                 return EncodeObject(cborObject, depth);
@@ -80,6 +83,7 @@ public static class Cbor
     private static byte[] EncodeText(string value)
     {
         var bytes = Encoding.UTF8.GetBytes(value);
+        if (bytes.Length > MaxStringBytes) throw new ProtocolException("CBOR 文本超过长度上限");
         return Concat(EncodeHead(MajorText, (ulong)bytes.Length), bytes);
     }
 
@@ -111,7 +115,11 @@ public static class Cbor
     private static byte[] EncodeArray(System.Collections.IEnumerable sequence, bool useFieldIds, int depth)
     {
         var items = new List<byte[]>();
-        foreach (var item in sequence) items.Add(EncodeValue(item, useFieldIds, depth + 1));
+        foreach (var item in sequence)
+        {
+            if (items.Count >= MaxItems) throw new ProtocolException("CBOR 数组元素数超过上限");
+            items.Add(EncodeValue(item, useFieldIds, depth + 1));
+        }
         var chunks = new List<byte[]> { EncodeHead(MajorArray, (ulong)items.Count) };
         chunks.AddRange(items);
         return Concat(chunks.ToArray());
@@ -119,6 +127,7 @@ public static class Cbor
 
     private static byte[] EncodeDictionary(IDictionary<string, object?> dictionary, bool useFieldIds, int depth)
     {
+        if (dictionary.Count > MaxItems) throw new ProtocolException("CBOR 映射元素数超过上限");
         var entries = new List<(byte[] Key, byte[] Value)>();
         var legacy = new Dictionary<string, object?>(StringComparer.Ordinal);
         Dictionary<string, object?>? extension = null;
@@ -196,6 +205,7 @@ public static class Cbor
 
     private static byte[] EmitMap(List<(byte[] Key, byte[] Value)> entries)
     {
+        if (entries.Count > MaxItems) throw new ProtocolException("CBOR 映射元素数超过上限");
         entries.Sort((left, right) => Compare(left.Key, right.Key));
         var chunks = new List<byte[]> { EncodeHead(MajorMap, (ulong)entries.Count) };
         foreach (var (key, item) in entries)
@@ -258,6 +268,7 @@ public static class Cbor
                 return -1 - (long)value;
             case MajorBytes:
             {
+                if (value > (ulong)MaxStringBytes) throw new ProtocolException("CBOR 字节串超过长度上限");
                 var length = checked((int)value);
                 if (offset + length > data.Length) throw new ProtocolException("CBOR 字节串截断");
                 var bytes = new byte[length];
@@ -267,6 +278,7 @@ public static class Cbor
             }
             case MajorText:
             {
+                if (value > (ulong)MaxStringBytes) throw new ProtocolException("CBOR 文本超过长度上限");
                 var length = checked((int)value);
                 if (offset + length > data.Length) throw new ProtocolException("CBOR 文本截断");
                 var text = Encoding.UTF8.GetString(data, offset, length);
@@ -275,6 +287,7 @@ public static class Cbor
             }
             case MajorArray:
             {
+                if (value > (ulong)MaxItems) throw new ProtocolException("CBOR 数组元素数超过上限");
                 var items = new List<object?>();
                 for (var index = 0; index < (int)value; index++)
                 {
@@ -283,7 +296,7 @@ public static class Cbor
                 return items;
             }
             case MajorMap:
-                return DecodeMap(data, ref offset, (int)value, depth);
+                return DecodeMap(data, ref offset, checked((int)value), depth);
             case MajorTag:
                 return DecodeValue(data, ref offset, depth + 1);
             default:
@@ -330,6 +343,7 @@ public static class Cbor
 
     private static object? DecodeMap(byte[] data, ref int offset, int count, int depth)
     {
+        if (count > MaxItems) throw new ProtocolException("CBOR 映射元素数超过上限");
         var entries = new List<(object? Key, object? Value, byte[] Raw, int? IntKey)>(count);
         for (var index = 0; index < count; index++)
         {

@@ -21,10 +21,19 @@ public sealed class Frame
     public bool HasExt { get; set; }
     public bool HasCrc32c { get; set; }
     public bool HasStatus { get; set; }
-    public bool AckReq { get; set; }
     public bool Idempotent { get; set; }
     public byte[] Payload { get; set; } = Array.Empty<byte>();
     public byte[]? Ext { get; set; }
+}
+
+/// <summary>帧解码上限配置：认证前收紧载荷/解压上限；JSON 仅调试允许；未协商压缩时拒绝压缩帧。</summary>
+public sealed record FrameDecodeLimits
+{
+    public static readonly FrameDecodeLimits Default = new();
+
+    public bool PreAuth { get; init; }
+    public bool AllowJson { get; init; }
+    public bool AllowCompressed { get; init; } = true;
 }
 
 public static class FrameCodec
@@ -70,6 +79,14 @@ public static class FrameCodec
         {
             throw new ProtocolException("HAS_STATUS 置位但缺少状态码");
         }
+        if (frame.Encoding is not (ProtocolConstants.Encodings.Cbor or ProtocolConstants.Encodings.Json or ProtocolConstants.Encodings.Raw))
+        {
+            throw new ProtocolException($"未知载荷编码：{frame.Encoding}");
+        }
+        if (frame.CompressionAlgorithm is not (ProtocolConstants.CompressionAlgorithms.None or ProtocolConstants.CompressionAlgorithms.Deflate))
+        {
+            throw new ProtocolException($"未知压缩算法：{frame.CompressionAlgorithm}");
+        }
 
         byte flagsA = 0;
         if (frame.More) flagsA |= ProtocolConstants.FlagsA.More;
@@ -77,7 +94,6 @@ public static class FrameCodec
         if (hasExt) flagsA |= ProtocolConstants.FlagsA.HasExt;
         if (frame.HasCrc32c) flagsA |= ProtocolConstants.FlagsA.HasCrc32c;
         if (frame.HasStatus) flagsA |= ProtocolConstants.FlagsA.HasStatus;
-        if (frame.AckReq) flagsA |= ProtocolConstants.FlagsA.AckReq;
 
         var flagsB = (byte)((frame.Encoding & 0b11) | ((frame.CompressionAlgorithm & 0b11) << 2));
         if (frame.Idempotent) flagsB |= 0b10000;
@@ -124,8 +140,9 @@ public static class FrameCodec
         return output;
     }
 
-    public static Frame Decode(byte[] data)
+    public static Frame Decode(byte[] data, FrameDecodeLimits? limits = null)
     {
+        limits ??= FrameDecodeLimits.Default;
         if (data.Length < HeaderBytes) throw new ProtocolException("帧长度不足 12 字节");
         if (data[0] != ProtocolConstants.Magic0 || data[1] != ProtocolConstants.Magic1)
         {
@@ -136,12 +153,30 @@ public static class FrameCodec
         if (!Enum.IsDefined(typeof(FrameTypeValues), (int)type)) throw new ProtocolException($"未知帧类型：{type}");
         var flagsA = data[4];
         var flagsB = data[5];
-        if ((flagsA & 0b11000000) != 0) throw new ProtocolException("flagsA 保留位非 0");
+        // flagsA bit5 为已废弃的 ACK_REQ，按保留位处理必须为 0
+        if ((flagsA & 0b11100000) != 0) throw new ProtocolException("flagsA 保留位非 0");
         if ((flagsB & 0b11100000) != 0) throw new ProtocolException("flagsB 保留位非 0");
         if (data[6] != 0 || data[7] != 0) throw new ProtocolException("保留字节非 0");
 
         var encoding = (byte)(flagsB & 0b11);
         var compression = (byte)((flagsB >> 2) & 0b11);
+        if (encoding is not (ProtocolConstants.Encodings.Cbor or ProtocolConstants.Encodings.Json or ProtocolConstants.Encodings.Raw))
+        {
+            throw new ProtocolException($"未知载荷编码：{encoding}");
+        }
+        if (encoding == ProtocolConstants.Encodings.Json && !limits.AllowJson)
+        {
+            throw new ProtocolException("JSON 编码仅限调试模式使用");
+        }
+        if (encoding == ProtocolConstants.Encodings.Raw &&
+            type is not (ProtocolConstants.FrameTypes.Stream or ProtocolConstants.FrameTypes.Ext))
+        {
+            throw new ProtocolException("RAW 编码只能用于 STREAM/EXT 帧");
+        }
+        if (compression is not (ProtocolConstants.CompressionAlgorithms.None or ProtocolConstants.CompressionAlgorithms.Deflate))
+        {
+            throw new ProtocolException($"未知压缩算法：{compression}");
+        }
         var connEpoch = ReadUInt32(data, 8);
 
         var more = (flagsA & ProtocolConstants.FlagsA.More) != 0;
@@ -149,32 +184,57 @@ public static class FrameCodec
         var hasExt = (flagsA & ProtocolConstants.FlagsA.HasExt) != 0;
         var hasCrc32c = (flagsA & ProtocolConstants.FlagsA.HasCrc32c) != 0;
         var hasStatus = (flagsA & ProtocolConstants.FlagsA.HasStatus) != 0;
-        var ackReq = (flagsA & ProtocolConstants.FlagsA.AckReq) != 0;
         var idempotent = (flagsB & 0b10000) != 0;
+        var isStream = type == ProtocolConstants.FrameTypes.Stream;
+
+        if (compressed && !limits.AllowCompressed) throw new ProtocolException("未协商压缩算法");
+        if (isStream && compressed) throw new ProtocolException("分片帧不得压缩");
+        if (type == ProtocolConstants.FrameTypes.Req && (more || hasStatus)) throw new ProtocolException("REQ 帧不得置 MORE/HAS_STATUS");
+        if (type == ProtocolConstants.FrameTypes.Res && more) throw new ProtocolException("RES 帧不得置 MORE");
+        if (isStream && hasStatus) throw new ProtocolException("STREAM 帧不得置 HAS_STATUS");
+        if ((type is ProtocolConstants.FrameTypes.Hello or ProtocolConstants.FrameTypes.HelloAck
+                or ProtocolConstants.FrameTypes.Ping or ProtocolConstants.FrameTypes.Pong
+                or ProtocolConstants.FrameTypes.Bye) && (compressed || hasStatus || more))
+        {
+            throw new ProtocolException("握手/心跳/关闭帧不得置 COMPRESSED/HAS_STATUS/MORE");
+        }
 
         var offset = HeaderBytes;
         var opId = (uint)Varint.Read(data, ref offset);
         var reqId = (uint)Varint.Read(data, ref offset);
         var corrId = (uint)Varint.Read(data, ref offset);
-        var isStream = type == ProtocolConstants.FrameTypes.Stream;
         uint? streamId = isStream ? (uint)Varint.Read(data, ref offset) : null;
         uint? seq = isStream ? (uint)Varint.Read(data, ref offset) : null;
         uint? statusCode = hasStatus ? (uint)Varint.Read(data, ref offset) : null;
-        var payloadLen = (int)Varint.Read(data, ref offset);
-        var extLen = hasExt ? (int)Varint.Read(data, ref offset) : 0;
-        int? uncompressedLen = compressed ? (int)Varint.Read(data, ref offset) : null;
+        var payloadLenRaw = Varint.Read(data, ref offset);
+        var extLenRaw = hasExt ? Varint.Read(data, ref offset) : 0UL;
+        var uncompressedLenRaw = compressed ? Varint.Read(data, ref offset) : (ulong?)null;
 
         if (compressed && compression == ProtocolConstants.CompressionAlgorithms.None)
         {
             throw new ProtocolException("压缩帧缺少压缩算法");
         }
-        if ((uncompressedLen ?? 0) > ProtocolConstants.MaxInflateBytes)
+        var maxInflate = limits.PreAuth ? ProtocolConstants.PreAuthInflateMaxBytes : ProtocolConstants.MaxInflateBytes;
+        if ((uncompressedLenRaw ?? 0UL) > (ulong)maxInflate)
         {
             throw new ProtocolException("解压后长度超过上限", "payload_too_large");
         }
-        var payloadLimit = isStream ? ProtocolConstants.ChunkSize : ProtocolConstants.PayloadMaxBytes;
-        if (payloadLen > payloadLimit) throw new ProtocolException("载荷超过上限", "payload_too_large");
-        if (extLen > ProtocolConstants.MaxExtBytes) throw new ProtocolException("扩展段超过上限", "payload_too_large");
+        var payloadLimit = limits.PreAuth
+            ? ProtocolConstants.PreAuthPayloadMaxBytes
+            : isStream ? ProtocolConstants.ChunkSize : ProtocolConstants.PayloadMaxBytes;
+        if (payloadLenRaw > (ulong)payloadLimit) throw new ProtocolException("载荷超过上限", "payload_too_large");
+        var extLimit = limits.PreAuth
+            ? ProtocolConstants.PreAuthPayloadMaxBytes
+            : ProtocolConstants.MaxExtBytes;
+        if (extLenRaw > (ulong)extLimit) throw new ProtocolException("扩展段超过上限", "payload_too_large");
+        if (limits.PreAuth && payloadLenRaw + extLenRaw > (ulong)ProtocolConstants.PreAuthPayloadMaxBytes)
+        {
+            throw new ProtocolException("载荷超过上限", "payload_too_large");
+        }
+        // 所有长度均已通过上限校验，这里再做 checked 转换防止任何整数截断
+        var payloadLen = checked((int)payloadLenRaw);
+        var extLen = checked((int)extLenRaw);
+        int? uncompressedLen = uncompressedLenRaw.HasValue ? checked((int)uncompressedLenRaw.Value) : null;
 
         var payloadStart = offset;
         var payloadEnd = payloadStart + payloadLen;
@@ -219,7 +279,6 @@ public static class FrameCodec
             HasExt = hasExt,
             HasCrc32c = hasCrc32c,
             HasStatus = hasStatus,
-            AckReq = ackReq,
             Idempotent = idempotent,
             Payload = payload,
             Ext = ext
