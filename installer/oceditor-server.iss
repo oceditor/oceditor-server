@@ -37,6 +37,41 @@ var
   SecurityPage: TInputOptionWizardPage;
   AdminPage: TInputQueryWizardPage;
 
+function DeleteServiceWithRetry(const ServiceName: String): Boolean;
+var
+  Attempt, ResultCode: Integer;
+begin
+  Result := False;
+  // net stop 会阻塞等待服务真正停止，确保旧服务释放 oceditor.db / audit.db 后再迁移或重装。
+  Exec('net.exe', 'stop ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  for Attempt := 1 to 5 do
+  begin
+    Exec('sc.exe', 'delete ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if ResultCode = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+    Sleep(1000);
+  end;
+end;
+
+function CreateServiceWithRetry(const Command: String): Boolean;
+var
+  Attempt, ResultCode: Integer;
+begin
+  Result := False;
+  for Attempt := 1 to 5 do
+  begin
+    if Exec('sc.exe', Command, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    Sleep(1000);
+  end;
+end;
+
 procedure InitializeWizard;
 begin
   SecurityPage := CreateInputOptionPage(wpSelectTasks,
@@ -112,6 +147,9 @@ begin
   ForceDirectories(DataDir);
   ForceDirectories(TlsDir);
 
+  // 升级前先停止旧服务并等待其退出，避免旧进程占用数据库导致新版本迁移/建管理员失败。
+  Exec('net.exe', 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
   if UseTls then
   begin
     Hosts := GetEnv('COMPUTERNAME') + ',localhost,127.0.0.1';
@@ -148,11 +186,10 @@ begin
   else if Lan then
     ServiceArgs := ServiceArgs + ' --allow-insecure';
 
-  Exec('sc.exe', 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('sc.exe', 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  DeleteServiceWithRetry('{#ServiceName}');
   Command := 'create {#ServiceName} binPath= "' + ExePath + ' ' + ServiceArgs +
     '" start= auto DisplayName= "OCEditor Server"';
-  if (not Exec('sc.exe', Command, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+  if not CreateServiceWithRetry(Command) then
   begin
     MsgBox('创建 Windows 服务失败（sc 返回 ' + IntToStr(ResultCode) +
       '）。程序文件已安装，可稍后手动注册服务。', mbError, MB_OK);
@@ -164,7 +201,8 @@ begin
     if (not Exec('sc.exe', 'start {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or
        (ResultCode <> 0) then
       MsgBox('服务已注册但启动失败（sc 返回 ' + IntToStr(ResultCode) +
-        '）。请检查端口 4318 是否被占用，或用 services.msc 查看。', mbError, MB_OK);
+        '）。请检查端口 4318 是否被占用、数据目录是否可写/旧服务是否已停止（迁移失败时服务端会拒绝启动），或用 services.msc 查看。',
+        mbError, MB_OK);
   end;
 
   if Lan then

@@ -396,6 +396,19 @@ internal static class Program
             }
         }
 
+        // 打开数据库之前自动执行升级迁移：已是目标结构则零开销跳过；失败时拒绝启动，绝不半开库。
+        var migration = SchemaMigrator.Run(config.DataDir, MigrationOptions.ForServerStartup(Console.WriteLine));
+        if (!migration.Ok)
+        {
+            Console.Error.WriteLine($"[migrate] 数据目录升级失败：{migration.Message}");
+            if (migration.BackupDir is not null)
+            {
+                Console.Error.WriteLine($"[migrate] 迁移前备份：{migration.BackupDir}");
+            }
+            Console.Error.WriteLine("[migrate] 服务端已拒绝启动；可用 oceditor-migrate --data-dir <目录> --dry-run 查看详情，修复后重试。");
+            return migration.ExitCode;
+        }
+
         using var store = new Store(config.DataDir);
         using var auditDb = new AuditDatabase(config.DataDir);
         var accounts = new Accounts(store.Db);

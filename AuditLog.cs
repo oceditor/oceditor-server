@@ -55,9 +55,10 @@ internal sealed class AuditLog
             }
             businessDb.Execute("DELETE FROM audit_log;");
         }
-        catch
+        catch (Exception error)
         {
-            // 迁移失败保留旧表，下次启动重试
+            // 迁移失败保留旧表，下次启动重试；输出告警便于排查（不再静默吞错）。
+            Console.Error.WriteLine($"[audit] 旧审计日志迁移失败：{error.Message}");
         }
     }
 

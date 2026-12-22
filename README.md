@@ -30,7 +30,7 @@ OCEditor Server 是 OCEditor 的 .NET 8 服务端，为 Windows、Android 和 We
 
 协议库已内置于本仓库的 `shared/OcEditor.Protocol`，单独克隆本仓库即可编译，无需再检出其他仓库。
 
-一键构建并发布自包含服务端（输出到 `dist/server/oceditor-server.exe`）：
+一键构建并发布自包含服务端与升级迁移程序（输出到 `dist/server/oceditor-server.exe` 与 `dist/server/oceditor-migrate.exe`）：
 
 ```powershell
 .\build.ps1
@@ -113,6 +113,43 @@ oceditor-server --host 0.0.0.0 --port 4318 --data-dir .\data `
 脚本会先执行自包含单文件发布，再在仓库内 `dist/installer/` 生成 `oceditor-server-<版本>-win-x64.exe` 及对应的 `.sha256` 文件。
 
 推送 `server-v*` 标签（例如 `server-v0.3.1`）后，GitHub Actions 会自动编译并发布 Release（安装包与校验文件）；推送到 `main` 或提交 PR 时只编译并上传构建产物。也可以手动运行 `.\installer\build-installer.ps1`。
+
+## 升级与数据库迁移
+
+从 0.3.0（结构版本 v3/v4/v5，含 TS 旧库与 0.3.0 ACL 版）升级到 0.3.1（v8）时，服务端会在打开数据库之前**自动执行升级迁移**：
+
+- 已是目标结构 v8：直接跳过，不产生额外写入；
+- 检测到旧结构或半迁移状态：先做一致性备份，再迁移并校验，成功后才继续启动；
+- 迁移失败（例如旧 0.3.0 服务端仍占用数据库、数据目录不可写、磁盘空间不足）：打印 `[migrate]` 中文原因并以非零退出码拒绝启动，不会带着半迁移库对外服务。
+
+迁移动作包括：补齐新表/新列/索引（`permissions`、`roles`、`project_members`、`audit_log`、`auth_throttle`、`idempotency`、`tokens.device_id`、`tokens.auth_epoch`、`idempotency.claim_token` 等）、无条件回填 `auth_epoch = 0` 的令牌、写入内置权限与角色、迁移旧工程所有权与历史重复设备、建立/修复独立审计库 `audit.db` 并迁移旧业务库中的审计历史行，最后写入 `PRAGMA user_version = 8`。业务库变更全部在单个事务内完成，失败自动回滚。
+
+迁移前备份默认保存在 `<data-dir>\migrations\pre-0.3.1-<UTC 时间戳>\`（包含 `oceditor.db`、`audit.db`、`auth-epoch` 与 `manifest.json`），不进入 `backups/` 列表，不会被自动备份保留策略清理。
+
+### 手动迁移程序 `oceditor-migrate`
+
+发布包与服务端安装目录中会同时提供 `oceditor-migrate.exe`，可在服务停止后独立执行迁移或做迁移前检查：
+
+```powershell
+# 只检查并列出待办事项，不写入任何文件
+.\oceditor-migrate.exe --data-dir .\data --dry-run
+
+# 执行迁移（默认先备份再迁移）
+.\oceditor-migrate.exe --data-dir .\data
+
+# 跳过备份 / 自定义备份根目录
+.\oceditor-migrate.exe --data-dir .\data --no-backup
+.\oceditor-migrate.exe --data-dir .\data --backup-dir D:\oc-backup
+```
+
+退出码：`0` 成功（已是最新/无需迁移/迁移完成/dry-run 正常）；`2` 参数错误；`3` 数据目录或数据库不可用、不可写或被占用；`4` 不支持的版本（高于 v8）或不是有效 SQLite 数据库；`5` 完整性/迁移后校验失败；`6` 迁移执行失败（业务库已回滚）。
+
+### 迁移失败时如何恢复
+
+- 确认旧版服务端/进程已停止，且数据目录、`oceditor.db`、`audit.db` 可读写；
+- 迁移过程中失败：业务库已回滚，按 `[migrate]` 报错处理后可重试；也可直接用 `migrations\pre-0.3.1-*` 备份目录中的 `oceditor.db` 还原（还原前删除残留的 `oceditor.db-wal` 与 `oceditor.db-shm`）；
+- `audit.db` 损坏时迁移程序会把原文件移入备份目录并重建空审计库，不阻塞业务库升级；
+- 升级完成后不要再用旧版 0.3.0 打开同一数据目录（旧版会将 `user_version` 写回旧值并签发 `auth_epoch = 0` 的令牌；如已发生，再次启动 0.3.1 会自动回填修复）。
 
 ## 常见问题
 
