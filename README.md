@@ -1,5 +1,15 @@
 # OCEditor Server
 
+> [!CAUTION]
+> **注意：您当前正在查看 Alpha 开发分支。**
+> 本分支代码处于高频开发中，稳定性与兼容性无任何保障，更新可能未经完整测试，极易导致：
+> - 数据丢失、损坏或异常暴露
+> - 权限结构损坏
+> - 其他安全漏洞或功能异常
+>
+> **除非您确实需要体验最新功能，并愿意自行承担数据丢失等全部风险，否则请勿用于生产环境或存放重要数据。**
+> 否则，请 [点击此处，回到稳定版分支](https://github.com/oceditor/oceditor-server/tree/master)。
+
 OCEditor Server 是 OCEditor 的 .NET 8 服务端，为 Windows、Android 和 Web 工作台提供账号鉴权后的项目同步、资源存储及服务管理能力。
 
 相关仓库：
