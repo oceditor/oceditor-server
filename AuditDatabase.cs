@@ -26,27 +26,7 @@ public sealed class AuditDatabase : IDisposable
         };
         _connection = new SqliteConnection(builder.ToString());
         _connection.Open();
-        Execute(
-            """
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            CREATE TABLE IF NOT EXISTS audit_log (
-              id           TEXT PRIMARY KEY,
-              at           TEXT NOT NULL,
-              actor_id     TEXT,
-              actor_name   TEXT NOT NULL DEFAULT '',
-              action       TEXT NOT NULL,
-              project_id   TEXT,
-              target       TEXT NOT NULL DEFAULT '',
-              result       TEXT NOT NULL DEFAULT 'ok',
-              ip           TEXT,
-              details_json TEXT NOT NULL DEFAULT '{}'
-            );
-            CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at DESC);
-            CREATE INDEX IF NOT EXISTS idx_audit_project ON audit_log(project_id, at DESC);
-            CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log(actor_id, at DESC);
-            CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action, at DESC);
-            """);
+        Execute(AuditDatabaseSchema.Sql);
     }
 
     public int Execute(string sql, params (string Name, object? Value)[] parameters)
