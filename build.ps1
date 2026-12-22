@@ -37,4 +37,24 @@ if (-not [string]::IsNullOrWhiteSpace($Version)) { $publishArgs += "-p:Version=$
 dotnet @publishArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 
-Write-Host "Server: $(Join-Path $publishDir 'oceditor-server.exe')"
+# Standalone upgrade migration tool (shares DatabaseSchema/SchemaMigrator sources with the server).
+$migrateProject = Join-Path $repoRoot "migrate\OcEditor.Migrate.csproj"
+$migratePublishArgs = @(
+    "publish", $migrateProject,
+    "-c", $Configuration,
+    "-r", "win-x64",
+    "--self-contained", "true",
+    "-p:PublishSingleFile=true",
+    "-p:IncludeNativeLibrariesForSelfExtract=true",
+    "-p:EnableCompressionInSingleFile=true",
+    "-p:DebugType=None",
+    "-p:DebugSymbols=false",
+    "-o", $publishDir
+)
+if (-not [string]::IsNullOrWhiteSpace($Version)) { $migratePublishArgs += "-p:Version=$Version" }
+
+dotnet @migratePublishArgs
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish (migrate) failed with exit code $LASTEXITCODE" }
+
+Write-Host "Server:  $(Join-Path $publishDir 'oceditor-server.exe')"
+Write-Host "Migrate: $(Join-Path $publishDir 'oceditor-migrate.exe')"

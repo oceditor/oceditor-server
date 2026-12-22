@@ -26,7 +26,9 @@ jobs:
           dotnet-version: "8.0.x"
 
       - name: Build
-        run: dotnet build .\OcEditor.Server.csproj -c Release
+        run: |
+          dotnet build .\OcEditor.Server.csproj -c Release
+          dotnet build .\migrate\OcEditor.Migrate.csproj -c Release
 
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y

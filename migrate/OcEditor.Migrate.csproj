@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>oceditor-migrate</AssemblyName>
+    <RootNamespace>OcEditor.Server</RootNamespace>
+    <Version>0.3.1</Version>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- 开发机可能只装了更高版本的运行时；允许向前滚动 -->
+    <RollForward>Major</RollForward>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.*" />
+  </ItemGroup>
+
+  <!-- 与服务端共用同一份结构定义与迁移引擎源码，避免结构漂移 -->
+  <ItemGroup>
+    <Compile Include="..\DatabaseSchema.cs" Link="Shared\DatabaseSchema.cs" />
+    <Compile Include="..\BuiltinAccess.cs" Link="Shared\BuiltinAccess.cs" />
+    <Compile Include="..\SchemaMigrator.cs" Link="Shared\SchemaMigrator.cs" />
+  </ItemGroup>
+
+</Project>

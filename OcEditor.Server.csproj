@@ -19,11 +19,14 @@
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="8.0.*" />
   </ItemGroup>
 
-  <!-- shared/ 是独立项目目录，不参与服务端本体的默认源码/内容扫描 -->
+  <!-- shared/ 与 migrate/ 是独立项目目录，不参与服务端本体的默认源码/内容扫描 -->
   <ItemGroup>
     <Compile Remove="shared\**\*.cs" />
     <Content Remove="shared\**\*" />
     <None Remove="shared\**\*" />
+    <Compile Remove="migrate\**\*.cs" />
+    <Content Remove="migrate\**\*" />
+    <None Remove="migrate\**\*" />
   </ItemGroup>
 
   <ItemGroup>

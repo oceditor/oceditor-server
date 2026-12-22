@@ -30,6 +30,17 @@ if (-not $SkipPublish) {
         -p:DebugSymbols=false `
         -o $publishDir
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+
+    # Also publish the standalone migration tool next to the server executable.
+    $migrateProject = Join-Path $packageRoot "migrate\OcEditor.Migrate.csproj"
+    dotnet publish $migrateProject -c $Configuration -r win-x64 --self-contained true `
+        -p:PublishSingleFile=true `
+        -p:IncludeNativeLibrariesForSelfExtract=true `
+        -p:EnableCompressionInSingleFile=true `
+        -p:DebugType=None `
+        -p:DebugSymbols=false `
+        -o $publishDir
+    if ($LASTEXITCODE -ne 0) { throw "dotnet publish (migrate) failed with exit code $LASTEXITCODE" }
 }
 
 $iscc = $env:INNO_SETUP_ISCC
