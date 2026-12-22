@@ -7,7 +7,7 @@ namespace OcEditor.Server;
 
 /// <summary>
 /// TLS 证书的加载与自签证书生成。
-/// 安装程序用 --tls-generate 生成 PEM 证书与私钥，服务端启动时用 --tls-cert/--tls-key 加载。
+/// 安装程序用 --tls-generate 生成 PEM 证书与私钥，服务端启动时按 config.yml 中的 tls-cert/tls-key 加载。
 /// </summary>
 internal static class TlsCertificateFactory
 {
@@ -82,7 +82,7 @@ internal static class TlsCertificateFactory
         else
         {
             var keyPath = Path.GetFullPath(config.TlsKeyPath
-                ?? throw new ArgumentException("PEM/CRT 证书需要 --tls-key 指定私钥"));
+                ?? throw new ArgumentException("PEM/CRT 证书需要在 config.yml 中配置 tls-key 指定私钥"));
             var pem = X509Certificate2.CreateFromPemFile(certPath, keyPath);
             // Windows 上临时密钥无法直接被 Kestrel 使用：导出 PFX 再导入一次。
 #pragma warning disable SYSLIB0057

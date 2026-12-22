@@ -13,9 +13,11 @@ namespace OcEditor.Server;
 
 public sealed class ServerConfig
 {
+    /// <summary>当前生效的配置文件完整路径（默认位于可执行文件同目录）。</summary>
+    public string ConfigPath { get; private init; } = string.Empty;
     public string Host { get; private init; } = "127.0.0.1";
     public int Port { get; private init; } = 4318;
-    public string DataDir { get; private init; } = DefaultDataDir();
+    public string DataDir { get; private init; } = string.Empty;
     /// <summary>允许非回环明文监听（更推荐放在 TLS 反代之后）。</summary>
     public bool AllowInsecure { get; private init; }
     /// <summary>执行 --new-invite 时先签发邀请码再退出。</summary>
@@ -42,7 +44,7 @@ public sealed class ServerConfig
     public int TlsGenerateDays { get; private init; } = 3650;
     /// <summary>只创建或重置管理员账号，不启动监听（安装程序使用）。</summary>
     public bool AdminOnly { get; private init; }
-    /// <summary>本机交互式管理控制台：auto（默认）| on（--console）| off（--no-console）。</summary>
+    /// <summary>本机交互式管理控制台：auto（默认）| on | off。</summary>
     public string ConsoleMode { get; private init; } = "auto";
     /// <summary>审计日志保留天数；0 表示不自动清理。</summary>
     public int AuditRetainDays { get; private init; } = 180;
@@ -54,44 +56,60 @@ public sealed class ServerConfig
     public const string Version = "0.3.1";
     public const int ApiVersion = 2;
 
-    private static string DefaultDataDir()
+    private static readonly HashSet<string> KnownConfigKeys = new(StringComparer.Ordinal)
     {
-        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        if (string.IsNullOrEmpty(local)) local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share");
-        return Path.Combine(local, "OCEditor", "server-data");
+        "host", "port", "data-dir", "allow-insecure", "allowed-hosts", "allowed-origins",
+        "tls-cert", "tls-key", "tls-cert-password", "serve-webui",
+        "backup-enabled", "backup-dir", "backup-interval-hours", "backup-retain",
+        "audit-retain-days", "console", "debug"
+    };
+
+    private static string ResolveFromExeDir(string path)
+    {
+        var trimmed = path.Trim();
+        return Path.IsPathRooted(trimmed)
+            ? Path.GetFullPath(trimmed)
+            : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, trimmed));
     }
 
     public const string Usage = """
         oceditor-server (C#) 0.3.1
-          --host <addr>        默认 127.0.0.1
-          --port <n>           默认 4318，0 表示随机端口
-          --data-dir <path>    数据目录
-          --allow-insecure     允许非回环监听且不套 TLS（有明文风险，仅限受信内网；与 --tls-cert 互斥）
-          --allowed-hosts <list>   额外允许的 Host 头主机名（逗号分隔；用于反代/自定义域名）
-          --allowed-origins <list> 额外允许的浏览器 Origin（逗号分隔；用于 GitHub Pages 等跨源 WebUI）
-          --tls-cert <path>    服务器证书：.pfx/.p12，或 .pem/.crt（需同时给 --tls-key）
-          --tls-key <path>     PEM/CRT 证书的私钥文件
-          --tls-cert-password <pwd>  PFX 证书密码（可空；会出现在进程参数里）
-          --tls-generate <dir> 生成自签证书与私钥后退出（安装程序使用）
-          --tls-generate-host <list>  自签证书附加的主机名 / IP，逗号分隔
-          --tls-generate-days <n>     自签证书有效期天数（默认 3650）
-          --new-invite <role>  签发一次性邀请码并退出（role: 任意已存在角色 key，如 server_admin）
-          --admin-user <name>  可选：脚本化部署时直接创建（或重置）管理员
-          --admin-password <pwd>  与 --admin-user 同用；会出现在进程参数里
-          --admin-only         只应用管理员账号后退出（安装程序使用）
-          --console            强制开启本机交互式管理控制台（stdin 被重定向时也可用）
-          --no-console         关闭本机交互式管理控制台
-          --serve-webui <dir>  托管 webui 静态站点（SPA 回退）
-          --no-backup          关闭定时备份
-          --backup-dir <path>  备份目录（默认 <data-dir>/backups）
-          --backup-interval-hours <n>  定时备份间隔小时（默认 24，正数）
-          --backup-retain <n>  自动备份保留份数（默认 7，正整数）
-          --audit-retain-days <n>  审计日志保留天数（默认 180，0 表示不自动清理）
-          --debug              叠加更细的诊断输出（帧日志、握手细节、机器可读的 OCEDITOR_READY JSON）
-          --help               显示帮助
+          配置文件：默认读取可执行文件同目录下的 config.yml（缺失时自动生成默认配置）
+          --config <path>, -c <path>  指定其他配置文件（相对路径按当前工作目录解析）
+
+        配置项（写入 config.yml，相对路径均相对可执行文件目录解析）：
+          host: 127.0.0.1                  监听地址
+          port: 4318                       监听端口，0 表示随机端口
+          data-dir: ./data                 数据目录（数据库、资产、备份）
+          allow-insecure: false            允许非回环监听且不套 TLS（有明文风险，仅限受信内网；与 tls-cert 互斥）
+          allowed-hosts: []                额外允许的 Host 头主机名（列表；用于反代/自定义域名）
+          allowed-origins: []              额外允许的浏览器 Origin（列表；用于 GitHub Pages 等跨源 WebUI）
+          tls-cert: ""                     服务器证书：.pfx/.p12，或 .pem/.crt（需同时配置 tls-key）
+          tls-key: ""                      PEM/CRT 证书的私钥文件
+          tls-cert-password: ""            PFX 证书密码（可空）
+          serve-webui: ""                  托管 webui 静态站点目录（需包含 index.html，启用 SPA 回退）
+          backup-enabled: true             是否启用定时备份
+          backup-dir: ""                   备份目录（默认 <data-dir>/backups）
+          backup-interval-hours: 24        定时备份间隔小时（正数）
+          backup-retain: 7                 自动备份保留份数（正整数）
+          audit-retain-days: 180           审计日志保留天数（0 表示不自动清理）
+          console: auto                    本机交互式管理控制台：auto | on | off
+          debug: false                     叠加更细的诊断输出（帧日志、握手细节、机器可读的 OCEDITOR_READY JSON）
+
+        一次性动作参数（仍然通过命令行传入）：
+          --tls-generate <dir>             生成自签证书与私钥后退出（安装程序使用）
+          --tls-generate-host <list>       自签证书附加的主机名 / IP，逗号分隔
+          --tls-generate-days <n>          自签证书有效期天数（默认 3650）
+          --new-invite <role>              签发一次性邀请码并退出（role: 任意已存在角色 key，如 server_admin）
+          --admin-user <name>              可选：脚本化部署时直接创建（或重置）管理员
+          --admin-password <pwd>           与 --admin-user 同用；会出现在进程参数里
+          --admin-only                     只应用管理员账号后退出（安装程序使用）
+          --help, -h                       显示帮助
+
+          旧配置参数（--host/--port/--data-dir 等）已移除，配置项请写入 config.yml。
 
         启动输出（无需任何开关）：
-          监听地址、WebSocket 路径、数据目录、版本号与当前鉴权模式默认打印。
+          监听地址、WebSocket 路径、数据目录、配置文件、版本号与当前鉴权模式默认打印。
 
         鉴权说明：
           所有连接（包括本机回环、反向代理转发）都必须通过真实账号登录，
@@ -105,39 +123,23 @@ public sealed class ServerConfig
           也可在服务端本机控制台（oceditor>）执行 user list / user passwd 等管理指令。
           服务器管理员不再拥有跨工程特权，管理他人工程需使用本机控制台。
 
-        非回环访问建议启用 TLS：直接用 --tls-cert/--tls-key 让服务端提供 wss，
+        非回环访问建议启用 TLS：在 config.yml 中配置 tls-cert/tls-key 让服务端提供 wss，
         或把 oceditor-server 放在 nginx / frp 等反向代理后面终止 TLS。
-        只有受信内网临时调试才用 `--allow-insecure` 显式接受明文风险。
+        只有受信内网临时调试才在 config.yml 中设置 allow-insecure: true 显式接受明文风险。
         共享 --token 已彻底移除；旧配置会被提示迁移，不会被静默忽略。
         """;
 
     public static ServerConfig Parse(string[] args)
     {
-        var host = "127.0.0.1";
-        var port = 4318;
-        var dataDir = DefaultDataDir();
-        var allowInsecure = false;
+        string? configPathArg = null;
+        var help = false;
         string? newInvite = null;
         string? adminUser = null;
         string? adminPassword = null;
-        string? serveWebui = null;
-        var help = false;
-        var debug = false;
-        var backupEnabled = true;
-        string? backupDir = null;
-        var backupIntervalHours = 24d;
-        var backupRetain = 7;
-        string? tlsCert = null;
-        string? tlsKey = null;
-        string? tlsPassword = null;
+        var adminOnly = false;
         string? tlsGenerateDir = null;
         string? tlsGenerateHosts = null;
         var tlsGenerateDays = 3650;
-        var adminOnly = false;
-        var consoleMode = "auto";
-        var auditRetainDays = 180;
-        var allowedHosts = Array.Empty<string>();
-        var allowedOrigins = Array.Empty<string>();
 
         for (var index = 0; index < args.Length; index++)
         {
@@ -145,27 +147,28 @@ public sealed class ServerConfig
             string Next() => index + 1 < args.Length ? args[++index] : throw new ArgumentException($"{current} 缺少参数");
             switch (current)
             {
-                case "--host": host = Next(); break;
-                case "--port": port = int.Parse(Next()); break;
-                case "--data-dir": dataDir = Next(); break;
-                case "--allow-insecure": allowInsecure = true; break;
-                case "--allowed-hosts":
-                    allowedHosts = SplitList(Next());
+                case "--config":
+                case "-c":
+                    configPathArg = Next();
                     break;
-                case "--allowed-origins":
-                    allowedOrigins = SplitList(Next()).Select(NormalizeOrigin).Where(item => item.Length > 0).ToArray();
+                case "--new-invite":
+                    newInvite = Next();
                     break;
-                case "--new-invite": newInvite = Next(); break;
-                case "--admin-user": adminUser = Next(); break;
-                case "--admin-password": adminPassword = Next(); break;
-                case "--admin-only": adminOnly = true; break;
-                case "--console": consoleMode = "on"; break;
-                case "--no-console": consoleMode = "off"; break;
-                case "--tls-cert": tlsCert = Next(); break;
-                case "--tls-key": tlsKey = Next(); break;
-                case "--tls-cert-password": tlsPassword = Next(); break;
-                case "--tls-generate": tlsGenerateDir = Next(); break;
-                case "--tls-generate-host": tlsGenerateHosts = Next(); break;
+                case "--admin-user":
+                    adminUser = Next();
+                    break;
+                case "--admin-password":
+                    adminPassword = Next();
+                    break;
+                case "--admin-only":
+                    adminOnly = true;
+                    break;
+                case "--tls-generate":
+                    tlsGenerateDir = Next();
+                    break;
+                case "--tls-generate-host":
+                    tlsGenerateHosts = Next();
+                    break;
                 case "--tls-generate-days":
                 {
                     var value = int.Parse(Next());
@@ -173,81 +176,131 @@ public sealed class ServerConfig
                     tlsGenerateDays = value;
                     break;
                 }
+                case "--help":
+                case "-h":
+                    help = true;
+                    break;
                 case "--token":
                     throw new ArgumentException(
                         "--token 已被移除：共享令牌无法区分用户。请改用首启引导码创建账号，或用 --new-invite 签发邀请码");
-                case "--serve-webui": serveWebui = Next(); break;
-                case "--no-backup": backupEnabled = false; break;
-                case "--backup-dir": backupDir = Next(); break;
-                case "--backup-interval-hours":
-                {
-                    var value = double.Parse(Next(), System.Globalization.CultureInfo.InvariantCulture);
-                    if (!double.IsFinite(value) || value <= 0) throw new ArgumentException("--backup-interval-hours 必须是正数");
-                    backupIntervalHours = value;
-                    break;
-                }
-                case "--backup-retain":
-                {
-                    var value = int.Parse(Next());
-                    if (value < 1) throw new ArgumentException("--backup-retain 必须是正整数");
-                    backupRetain = value;
-                    break;
-                }
-                case "--audit-retain-days":
-                {
-                    var value = int.Parse(Next());
-                    if (value < 0) throw new ArgumentException("--audit-retain-days 不能为负数");
-                    auditRetainDays = value;
-                    break;
-                }
-                case "--help":
-                case "-h": help = true; break;
-                case "--debug": debug = true; break;
-                default: throw new ArgumentException($"未知参数：{current}");
+                default:
+                    throw new ArgumentException(
+                        $"未知参数：{current}。配置项请在 config.yml 中设置，仅支持 --config 指定配置文件");
             }
         }
 
-        if (port is < 0 or > 65535) throw new ArgumentException("端口必须在 0..65535");
+        if (help)
+        {
+            return new ServerConfig { ShowHelp = true };
+        }
+
+        var explicitConfig = configPathArg is not null;
+        var configPath = explicitConfig
+            ? Path.GetFullPath(configPathArg!)
+            : Path.Combine(AppContext.BaseDirectory, "config.yml");
+        if (!File.Exists(configPath))
+        {
+            if (explicitConfig)
+            {
+                throw new ArgumentException($"配置文件不存在：{configPath}");
+            }
+            try
+            {
+                File.WriteAllText(configPath, ConfigFile.DefaultTemplate, new UTF8Encoding(false));
+            }
+            catch (Exception error)
+            {
+                throw new ArgumentException($"无法生成默认配置文件 {configPath}：{error.Message}");
+            }
+            Console.WriteLine($"[config] 已生成默认配置文件：{configPath}");
+        }
+
+        var file = ConfigFile.Load(configPath);
+        file.EnsureKnownKeys(KnownConfigKeys);
+        var host = file.GetString("host", "127.0.0.1").Trim();
+        if (host.Length == 0) throw new ArgumentException("配置项 \"host\" 不能为空");
+        var port = file.GetInt("port", 4318);
+        var dataDirText = file.GetString("data-dir", "./data").Trim();
+        if (dataDirText.Length == 0) throw new ArgumentException("配置项 \"data-dir\" 不能为空");
+        var dataDir = ResolveFromExeDir(dataDirText);
+        var allowInsecure = file.GetBool("allow-insecure", false);
+        var allowedHosts = file.GetList("allowed-hosts")
+            .Select(item => item.Trim())
+            .Where(item => item.Length > 0)
+            .ToArray();
+        var allowedOrigins = file.GetList("allowed-origins")
+            .Select(NormalizeOrigin)
+            .Where(item => item.Length > 0)
+            .ToArray();
+        var tlsCertText = file.GetOptionalString("tls-cert")?.Trim();
+        var tlsKeyText = file.GetOptionalString("tls-key")?.Trim();
+        var tlsPassword = file.GetOptionalString("tls-cert-password");
+        var serveWebuiText = file.GetOptionalString("serve-webui")?.Trim();
+        var backupEnabled = file.GetBool("backup-enabled", true);
+        var backupDirText = file.GetOptionalString("backup-dir")?.Trim();
+        var backupIntervalHours = file.GetDouble("backup-interval-hours", 24d);
+        var backupRetain = file.GetInt("backup-retain", 7);
+        var auditRetainDays = file.GetInt("audit-retain-days", 180);
+        var consoleMode = file.GetString("console", "auto").Trim().ToLowerInvariant();
+        var debug = file.GetBool("debug", false);
+
+        if (port is < 0 or > 65535) throw new ArgumentException("配置项 \"port\" 必须在 0..65535");
+        if (consoleMode is not ("auto" or "on" or "off"))
+        {
+            throw new ArgumentException("配置项 \"console\" 只能是 auto、on 或 off");
+        }
+        if (!double.IsFinite(backupIntervalHours) || backupIntervalHours <= 0)
+        {
+            throw new ArgumentException("配置项 \"backup-interval-hours\" 必须是正数");
+        }
+        if (backupRetain < 1) throw new ArgumentException("配置项 \"backup-retain\" 必须是正整数");
+        if (auditRetainDays < 0) throw new ArgumentException("配置项 \"audit-retain-days\" 不能为负数");
+
+        var serveWebui = string.IsNullOrEmpty(serveWebuiText) ? null : ResolveFromExeDir(serveWebuiText);
+        var backupDir = string.IsNullOrEmpty(backupDirText) ? null : ResolveFromExeDir(backupDirText);
+        var tlsCert = string.IsNullOrEmpty(tlsCertText) ? null : ResolveFromExeDir(tlsCertText);
+        var tlsKey = string.IsNullOrEmpty(tlsKeyText) ? null : ResolveFromExeDir(tlsKeyText);
+
         if (serveWebui is not null && !File.Exists(Path.Combine(serveWebui, "index.html")))
         {
-            throw new ArgumentException("--serve-webui 目录缺少 index.html");
+            throw new ArgumentException("配置项 \"serve-webui\" 目录缺少 index.html");
         }
         if (tlsCert is not null && tlsGenerateDir is not null)
         {
-            throw new ArgumentException("--tls-cert 与 --tls-generate 不能同时使用");
+            throw new ArgumentException("配置项 \"tls-cert\" 与 --tls-generate 不能同时使用");
         }
         if (tlsCert is not null)
         {
-            if (!File.Exists(Path.GetFullPath(tlsCert)))
+            if (!File.Exists(tlsCert))
             {
-                throw new ArgumentException($"--tls-cert 文件不存在：{tlsCert}");
+                throw new ArgumentException($"配置项 \"tls-cert\" 文件不存在：{tlsCert}");
             }
             var extension = Path.GetExtension(tlsCert).ToLowerInvariant();
             var pkcs12 = extension is ".pfx" or ".p12";
             if (pkcs12 && tlsKey is not null)
             {
-                throw new ArgumentException("PFX/P12 证书已包含私钥，不能再指定 --tls-key");
+                throw new ArgumentException("PFX/P12 证书已包含私钥，不能再配置 \"tls-key\"");
             }
             if (!pkcs12 && tlsKey is null)
             {
-                throw new ArgumentException("PEM/CRT 证书需要同时用 --tls-key 指定私钥文件");
+                throw new ArgumentException("PEM/CRT 证书需要同时用 \"tls-key\" 配置私钥文件");
             }
-            if (tlsKey is not null && !File.Exists(Path.GetFullPath(tlsKey)))
+            if (tlsKey is not null && !File.Exists(tlsKey))
             {
-                throw new ArgumentException($"--tls-key 文件不存在：{tlsKey}");
+                throw new ArgumentException($"配置项 \"tls-key\" 文件不存在：{tlsKey}");
             }
             if (tlsKey is not null && tlsPassword is not null)
             {
-                throw new ArgumentException("PEM/CRT 证书不使用密码，请移除 --tls-cert-password");
+                throw new ArgumentException("PEM/CRT 证书不使用密码，请移除配置项 \"tls-cert-password\"");
             }
         }
         else if (tlsKey is not null || tlsPassword is not null)
         {
-            throw new ArgumentException("--tls-key / --tls-cert-password 必须与 --tls-cert 同用");
+            throw new ArgumentException("配置项 \"tls-key\" / \"tls-cert-password\" 必须与 \"tls-cert\" 同用");
         }
         if (tlsCert is not null && allowInsecure)
         {
-            throw new ArgumentException("已配置 --tls-cert 时不需要 --allow-insecure：TLS 已提供加密");
+            throw new ArgumentException("已配置 \"tls-cert\" 时不需要 \"allow-insecure\"：TLS 已提供加密");
         }
         if (tlsGenerateDir is not null && string.IsNullOrWhiteSpace(tlsGenerateDir))
         {
@@ -257,8 +310,8 @@ public sealed class ServerConfig
         if (!loopback && !allowInsecure && tlsCert is null)
         {
             throw new ArgumentException(
-                $"host={host} 不是回环地址：请用 --tls-cert/--tls-key 启用 TLS，" +
-                "或置于反向代理后使用 wss://，或加 --allow-insecure 明确接受明文风险");
+                $"host={host} 不是回环地址：请在 config.yml 中配置 tls-cert/tls-key 启用 TLS，" +
+                "或置于反向代理后使用 wss://，或配置 allow-insecure: true 明确接受明文风险");
         }
         if (!loopback && tlsCert is not null)
         {
@@ -268,8 +321,8 @@ public sealed class ServerConfig
         else if (!loopback && allowInsecure)
         {
             Console.Error.WriteLine(
-                "[net] 警告：已用 --allow-insecure 放行非回环明文监听。口令派生证明、会话令牌与工程内容都可能被旁听，" +
-                "仅限受信内网临时使用。推荐做法：用 --tls-cert/--tls-key 启用 TLS，或用 nginx / Caddy 终止 TLS 后反代到 127.0.0.1。");
+                "[net] 警告：已在 config.yml 中启用 allow-insecure 放行非回环明文监听。口令派生证明、会话令牌与工程内容都可能被旁听，" +
+                "仅限受信内网临时使用。推荐做法：在 config.yml 中配置 tls-cert/tls-key 启用 TLS，或用 nginx / Caddy 终止 TLS 后反代到 127.0.0.1。");
         }
         else if (!loopback)
         {
@@ -296,23 +349,24 @@ public sealed class ServerConfig
 
         return new ServerConfig
         {
+            ConfigPath = configPath,
             Host = host,
             Port = port,
-            DataDir = Path.GetFullPath(dataDir),
+            DataDir = dataDir,
             AllowInsecure = allowInsecure,
             NewInviteRole = newInvite,
             AdminUser = adminUser,
             AdminPassword = adminPassword,
             AdminOnly = adminOnly,
-            ServeWebui = serveWebui is null ? null : Path.GetFullPath(serveWebui),
+            ServeWebui = serveWebui,
             ShowHelp = help,
             Debug = debug,
             BackupEnabled = backupEnabled,
-            BackupDir = backupDir is null ? null : Path.GetFullPath(backupDir),
+            BackupDir = backupDir,
             BackupIntervalHours = backupIntervalHours,
             BackupRetain = backupRetain,
-            TlsCertPath = tlsCert is null ? null : Path.GetFullPath(tlsCert),
-            TlsKeyPath = tlsKey is null ? null : Path.GetFullPath(tlsKey),
+            TlsCertPath = tlsCert,
+            TlsKeyPath = tlsKey,
             TlsCertPassword = tlsPassword,
             TlsGenerateDir = tlsGenerateDir is null ? null : Path.GetFullPath(tlsGenerateDir),
             TlsGenerateHosts = tlsGenerateHosts,
@@ -323,11 +377,6 @@ public sealed class ServerConfig
             AllowedOrigins = allowedOrigins
         };
     }
-
-    private static string[] SplitList(string raw) =>
-        raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(item => item.Length > 0)
-            .ToArray();
 
     private static string NormalizeOrigin(string raw)
     {
@@ -514,7 +563,7 @@ internal static class Program
         }
 
         backups.Schedule();
-        // 审计日志每 24 小时清理一次（--audit-retain-days 0 表示关闭）
+        // 审计日志每 24 小时清理一次（audit-retain-days 为 0 表示关闭）
         if (config.AuditRetainDays > 0)
         {
             _ = Task.Run(async () =>
@@ -688,7 +737,7 @@ internal static class Program
         return string.Join('-', Enumerable.Range(0, 4).Select(group => text.Substring(group * 4, 4)));
     }
 
-    /// <summary>首启管理员凭据：醒目打印一次；--debug 下额外给出机器可读行供宿主展示。</summary>
+    /// <summary>首启管理员凭据：醒目打印一次；debug 开启时额外给出机器可读行供宿主展示。</summary>
     private static void PrintFirstRunAdmin(ServerConfig config, string name, string password)
     {
         var rule = new string('=', 68);
@@ -697,7 +746,7 @@ internal static class Program
         Console.WriteLine("  首次启动：已创建管理员账号（仅显示一次，请立即保存）");
         Console.WriteLine($"    用户名：{name}");
         Console.WriteLine($"    密码：  {password}");
-        Console.WriteLine($"  忘记密码：oceditor-server --data-dir \"{config.DataDir}\" --admin-user {name} --admin-password <新密码>");
+        Console.WriteLine($"  忘记密码：oceditor-server --config \"{config.ConfigPath}\" --admin-user {name} --admin-password <新密码>");
         Console.WriteLine("  密码只在这里显示，不会写入任何日志文件；登录后请尽快在客户端修改。");
         Console.WriteLine(rule);
         Console.WriteLine();
@@ -726,6 +775,7 @@ internal static class Program
         Console.WriteLine($"oceditor-server {ServerConfig.Version} 已启动");
         Console.WriteLine($"  监听地址：{scheme}://{host}:{boundPort}");
         Console.WriteLine($"  WebSocket：{wsScheme}://{host}:{boundPort}{ProtocolConstants.WsPathV2}（子协议 {ProtocolConstants.WsSubprotocolV2}）");
+        Console.WriteLine($"  配置文件：{config.ConfigPath}");
         Console.WriteLine($"  数据目录：{config.DataDir}");
         if (tls)
         {
@@ -737,11 +787,11 @@ internal static class Program
             : "  定时备份：已关闭");
         if (config.AllowInsecure)
         {
-            Console.WriteLine("  明文监听：已开启 --allow-insecure（仅限受信内网）");
+            Console.WriteLine("  明文监听：已开启 allow-insecure（仅限受信内网）");
         }
         Console.WriteLine(config.Debug
-            ? "  诊断：--debug 已开启（帧日志 / 握手细节）"
-            : "  提示：加 --debug 可查看帧日志、握手细节与机器可读的 READY 行");
+            ? "  诊断：debug 已开启（帧日志 / 握手细节）"
+            : "  提示：在 config.yml 中设置 debug: true 可查看帧日志、握手细节与机器可读的 READY 行");
         Console.WriteLine();
         Console.Out.Flush();
     }

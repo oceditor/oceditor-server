@@ -29,8 +29,8 @@ UninstallDisplayName={#AppName} {#MyVersion}
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Dirs]
-Name: "{commonappdata}\OCEditor\server-data"; Permissions: system-full admins-full
-Name: "{commonappdata}\OCEditor\server-data\tls"; Permissions: system-full admins-full
+Name: "{app}\data"; Permissions: system-full admins-full
+Name: "{app}\data\tls"; Permissions: system-full admins-full
 
 [Code]
 var
@@ -130,14 +130,15 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  ExePath, DataDir, TlsDir, CertPath, KeyPath, Hosts, ServiceArgs, Command: String;
+  ExePath, ConfigPath, ConfigText, HostValue, DataDir, TlsDir, CertPath, KeyPath, Hosts, Command: String;
   UseTls, Lan, HasAdmin, Ok: Boolean;
   ResultCode: Integer;
 begin
   if CurStep <> ssPostInstall then Exit;
 
   ExePath := ExpandConstant('{app}\oceditor-server.exe');
-  DataDir := ExpandConstant('{commonappdata}\OCEditor\server-data');
+  ConfigPath := ExpandConstant('{app}\config.yml');
+  DataDir := ExpandConstant('{app}\data');
   UseTls := SecurityPage.Values[0];
   Lan := SecurityPage.Values[1];
   TlsDir := DataDir + '\tls';
@@ -147,6 +148,25 @@ begin
   ForceDirectories(DataDir);
   ForceDirectories(TlsDir);
 
+  if Lan then HostValue := '0.0.0.0' else HostValue := '127.0.0.1';
+  ConfigText :=
+    '# OCEditor Server 配置文件' + #13#10 +
+    '# 相对路径均相对于 oceditor-server 可执行文件所在目录解析' + #13#10 +
+    'host: ' + HostValue + #13#10 +
+    'port: 4318' + #13#10 +
+    'data-dir: ./data' + #13#10;
+  if Lan and (not UseTls) then
+    ConfigText := ConfigText + 'allow-insecure: true' + #13#10;
+  if UseTls then
+    ConfigText := ConfigText +
+      'tls-cert: ./data/tls/server-cert.pem' + #13#10 +
+      'tls-key: ./data/tls/server-key.pem' + #13#10;
+  if not SaveStringToFile(ConfigPath, ConfigText, False) then
+  begin
+    MsgBox('写入配置文件失败：' + ConfigPath + '，安装已中止。', mbError, MB_OK);
+    Abort;
+  end;
+
   // 升级前先停止旧服务并等待其退出，避免旧进程占用数据库导致新版本迁移/建管理员失败。
   Exec('net.exe', 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
@@ -154,11 +174,11 @@ begin
   begin
     Hosts := GetEnv('COMPUTERNAME') + ',localhost,127.0.0.1';
     Ok := Exec(ExePath,
-      '--tls-generate "' + TlsDir + '" --tls-generate-host "' + Hosts + '" --tls-generate-days 3650',
+      '--config "' + ConfigPath + '" --tls-generate "' + TlsDir + '" --tls-generate-host "' + Hosts + '" --tls-generate-days 3650',
       DataDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
     if (not Ok) or (ResultCode <> 0) or (not FileExists(CertPath)) or (not FileExists(KeyPath)) then
     begin
-      MsgBox('自签名证书生成失败，安装已中止。请确认 C:\ProgramData\OCEditor 可写后重试。', mbError, MB_OK);
+      MsgBox('自签名证书生成失败，安装已中止。请确认 ' + DataDir + ' 可写后重试。', mbError, MB_OK);
       Abort;
     end;
   end;
@@ -167,7 +187,7 @@ begin
   if HasAdmin then
   begin
     Ok := Exec(ExePath,
-      '--data-dir "' + DataDir + '" --admin-only --admin-user "' + Trim(AdminPage.Values[0]) +
+      '--config "' + ConfigPath + '" --admin-only --admin-user "' + Trim(AdminPage.Values[0]) +
       '" --admin-password "' + AdminPage.Values[1] + '"',
       DataDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
     if (not Ok) or (ResultCode <> 0) then
@@ -177,18 +197,9 @@ begin
     end;
   end;
 
-  if Lan then
-    ServiceArgs := '--host 0.0.0.0 --port 4318 --data-dir ' + DataDir
-  else
-    ServiceArgs := '--host 127.0.0.1 --port 4318 --data-dir ' + DataDir;
-  if UseTls then
-    ServiceArgs := ServiceArgs + ' --tls-cert ' + CertPath + ' --tls-key ' + KeyPath
-  else if Lan then
-    ServiceArgs := ServiceArgs + ' --allow-insecure';
-
   DeleteServiceWithRetry('{#ServiceName}');
-  Command := 'create {#ServiceName} binPath= "' + ExePath + ' ' + ServiceArgs +
-    '" start= auto DisplayName= "OCEditor Server"';
+  Command := 'create {#ServiceName} binPath= "\"' + ExePath + '\" --config \"' + ConfigPath +
+    '\"" start= auto DisplayName= "OCEditor Server"';
   if not CreateServiceWithRetry(Command) then
   begin
     MsgBox('创建 Windows 服务失败（sc 返回 ' + IntToStr(ResultCode) +

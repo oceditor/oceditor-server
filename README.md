@@ -14,7 +14,7 @@ OCEditor 的 .NET 8 自托管服务端，为 Windows、Android 和 Web 客户端
 ### 方式一：Windows 安装包（推荐）
 
 1. 打开 [Releases](https://github.com/oceditor/oceditor-server/releases)，下载 `oceditor-server-<版本>-win-x64.exe` 及对应的 `.sha256` 校验文件。
-2. 运行安装程序，按向导选择安装位置、数据目录、网络访问方式（本机或局域网）、TLS 证书和管理员账号。安装包内是自包含的 x64 单文件程序，无需另装 .NET 运行时。
+2. 运行安装程序，按向导选择安装位置、网络访问方式（本机或局域网）、TLS 证书和管理员账号。安装程序会在安装目录生成 `config.yml`，数据默认放在安装目录下的 `data/`。安装包内是自包含的 x64 单文件程序，无需另装 .NET 运行时。
 3. 启动后，在客户端或 WebUI 中连接 `ws://127.0.0.1:4318/ws/v2`（启用 TLS 时为 `wss://`）。
 
 安装程序会把服务端注册为 Windows 服务（服务名 `OCEditorServer`），升级时会先停止旧服务再执行迁移。
@@ -39,12 +39,14 @@ OCEditor 的 .NET 8 自托管服务端，为 Windows、Android 和 Web 客户端
 
 ```powershell
 dotnet build .\OcEditor.Server.csproj -c Release
-dotnet run -c Release -- --host 127.0.0.1 --port 4318 --data-dir .\data
+dotnet run -c Release
 ```
 
 ### 首次启动
 
-空数据目录首次启动时，服务端会自动创建管理员，并打印随机密码和短期一次性引导码；密码只输出一次、不写入日志，请立即保存。默认数据目录为 `%LOCALAPPDATA%\OCEditor\server-data`（显式传入 `--data-dir` 时使用该目录）。
+首次启动会在可执行文件所在目录（`dotnet run` 时为 `bin\Release\net8.0\`）自动生成带注释的默认 `config.yml`，配置内相对路径（包括默认的 `data-dir: ./data`）均相对可执行文件目录解析。
+
+空数据目录首次启动时，服务端会自动创建管理员，并打印随机密码和短期一次性引导码；密码只输出一次、不写入日志，请立即保存。
 
 本机交互式终端会进入管理控制台：
 
@@ -58,7 +60,7 @@ oceditor> invite create member --hours 24
 
 ### 远程访问
 
-服务端默认只监听 `127.0.0.1`。要让其他设备访问，需要监听 `0.0.0.0` 或指定网卡地址，并启用 TLS（`--tls-cert` / `--tls-key`）或通过 nginx、Caddy、frp 等反向代理终止 TLS，向客户端提供 `wss://`。`--allow-insecure` 会明文传输登录凭据与会话令牌，只适合隔离的受信内网临时调试。
+服务端默认只监听 `127.0.0.1`。要让其他设备访问，需要在 `config.yml` 中将 `host` 改为 `0.0.0.0` 或指定网卡地址，并配置 TLS（`tls-cert` / `tls-key`）或通过 nginx、Caddy、frp 等反向代理终止 TLS，向客户端提供 `wss://`。`allow-insecure: true` 会明文传输登录凭据与会话令牌，只适合隔离的受信内网临时调试。
 
 ## 你可能关心的问题
 
@@ -68,10 +70,10 @@ oceditor> invite create member --hours 24
 
 ### 首次启动的管理员密码丢失了怎么办？
 
-在同一数据目录上执行管理员重置，然后重新启动服务：
+在同一配置（同一数据目录）上执行管理员重置，然后重新启动服务：
 
 ```powershell
-oceditor-server --data-dir .\data --admin-user admin --admin-password '<至少 8 位的新密码>' --admin-only
+oceditor-server --config "<配置文件路径>" --admin-user admin --admin-password '<至少 8 位的新密码>' --admin-only
 ```
 
 若服务端能交互运行，也可以在 `oceditor>` 控制台使用 `user passwd admin`；省略 `--password` 时会生成并仅显示一次随机密码。不要把含明文密码的命令写进共享脚本或提交到版本库。
@@ -88,25 +90,25 @@ oceditor-server --data-dir .\data --admin-user admin --admin-password '<至少 8
 oceditor> invite create member --hours 24
 ```
 
-也可以在服务停止或维护时执行 `oceditor-server --data-dir <目录> --new-invite member`。邀请码只显示一次、一次使用后失效；角色必须是已经存在的角色 key。
+也可以在服务停止或维护时执行 `oceditor-server --config "<配置文件路径>" --new-invite member`。邀请码只显示一次、一次使用后失效；角色必须是已经存在的角色 key。
 
 ### 数据放在哪里？如何备份或恢复？
 
-显式指定 `--data-dir` 后，`oceditor.db`、`assets/` 和默认的 `backups/` 都位于该目录。默认每隔 24 小时创建一次备份并保留 7 份，可用 `--backup-dir`、`--backup-interval-hours`、`--backup-retain` 或 `--no-backup` 调整。
+数据目录由 `config.yml` 中的 `data-dir` 决定，默认 `./data`，即**可执行文件所在目录**下的 `data/`；`oceditor.db`、`audit.db`、`assets/` 和默认的 `backups/` 都位于该目录。默认每隔 24 小时创建一次备份并保留 7 份，可在 `config.yml` 中用 `backup-dir`、`backup-interval-hours`、`backup-retain` 或 `backup-enabled: false` 调整。
 
 登录本机控制台后可运行 `backup list`、`backup create`、`backup restore <id>`。还原会覆盖当前数据库与资产，服务端会先创建 `pre-restore` 备份。复制整个数据目录进行离线备份前，仍应先停止服务以保证文件一致。
 
 ### 服务启动后没有看到管理控制台？
 
-控制台仅在交互式终端中自动开启，在 Windows 服务、重定向标准输入和多数后台启动方式下会关闭。前台调试可加 `--console`；后台部署不要依赖交互控制台，应在启动前用 `--new-invite`、`--admin-user` 等方式管理账号，或在维护窗口前台运行。
+控制台仅在交互式终端中自动开启，在 Windows 服务、重定向标准输入和多数后台启动方式下会关闭。前台调试可在 `config.yml` 中设置 `console: on`；后台部署不要依赖交互控制台，应在启动前用 `--new-invite`、`--admin-user` 等方式管理账号，或在维护窗口前台运行。
 
 ### 能从 0.3.0 直接升级到 0.3.1 吗？
 
 可以。首次启动 0.3.1 时会在打开数据库之前自动执行升级迁移到结构版本 v8；检测到旧结构或半迁移状态时会先做一致性备份，再迁移并校验。升级完成后不要再用旧版 0.3.0 打开同一数据目录。手动迁移与失败恢复见下文「进阶参考」。
 
-### 可以直接用 `--serve-webui` 提供网页吗？
+### 可以直接提供网页吗？
 
-可以，但参数中的目录必须已经包含 `index.html`；入口不存在时服务端会拒绝启动。本仓库不包含 WebUI 构建产物，应先在 WebUI 或客户端仓库构建静态站点，再把输出目录传给服务端。
+可以，在 `config.yml` 中把 `serve-webui` 指向已经包含 `index.html` 的静态站点目录即可启用 SPA 回退；入口不存在时服务端会拒绝启动。本仓库不包含 WebUI 构建产物，应先在 WebUI 或客户端仓库构建静态站点，再把输出目录配置给服务端（相对路径同样相对可执行文件目录解析）。
 
 ### 服务端自带 Web 界面吗？
 
@@ -134,45 +136,64 @@ OCEditor 是本地优先的 OC（原创角色）与世界观创作工作台，�
 
 ## 进阶参考
 
-### 常用启动参数
+### 配置文件（config.yml）
+
+配置项统一写在 `config.yml` 中，不再通过命令行参数指定。默认读取可执行文件同目录下的 `config.yml`；文件不存在时首次启动会自动生成带注释的完整默认配置。可用 `--config <path>`（或 `-c <path>`）指定其他配置文件，显式指定的文件不存在会报错退出。
+
+`config.yml` 内的相对路径（如 `./data`、证书、WebUI 目录）一律相对**可执行文件所在目录**解析，与启动时的工作目录无关。
+
+| 配置键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `host` | `127.0.0.1` | 监听地址；`localhost`、`::1` 也视为回环地址 |
+| `port` | `4318` | 监听端口；`0` 表示由系统分配随机端口 |
+| `data-dir` | `./data` | 数据库、资产和默认备份所在目录 |
+| `allow-insecure` | `false` | 允许非回环地址上的明文监听，仅供受信网络临时调试 |
+| `allowed-hosts` | `[]` | 额外允许的 Host 头主机名列表（反代/自定义域名） |
+| `allowed-origins` | `[]` | 额外允许的浏览器 Origin 列表（跨源 WebUI） |
+| `tls-cert` | `""` | PFX/P12 证书，或需要配合 `tls-key` 使用的 PEM/CRT 证书 |
+| `tls-key` | `""` | PEM/CRT 证书私钥 |
+| `tls-cert-password` | `""` | PFX/P12 密码，可为空 |
+| `serve-webui` | `""` | 托管静态 WebUI 目录（必须包含 `index.html`），并启用 SPA 回退 |
+| `backup-enabled` | `true` | 是否启用定时备份 |
+| `backup-dir` | `""` | 自定义备份目录，留空为 `<data-dir>/backups` |
+| `backup-interval-hours` | `24` | 自动备份间隔小时数（正数） |
+| `backup-retain` | `7` | 自动备份保留数量（正整数） |
+| `audit-retain-days` | `180` | 审计日志保留天数；`0` 表示不自动清理 |
+| `console` | `auto` | 本机交互式管理控制台：`auto` / `on` / `off` |
+| `debug` | `false` | 输出帧、握手及机器可读的 `OCEDITOR_READY` 诊断信息 |
+
+> 破坏性变更：旧版本的 `--host`、`--port`、`--data-dir`、`--tls-cert`、`--console`、`--serve-webui`、`--debug` 等配置参数已全部移除，传入会报参数错误；请迁移到 `config.yml`。`oceditor-migrate` 的 `--data-dir` 等参数保持不变。
+
+其余命令行参数仅用于指定配置文件和一次性管理/维护动作：
 
 | 参数 | 说明 |
 | --- | --- |
-| `--host <addr>` | 监听地址，默认 `127.0.0.1` |
-| `--port <n>` | 监听端口，默认 `4318`；`0` 表示由系统分配随机端口 |
-| `--data-dir <path>` | 数据库、资产和默认备份所在目录 |
-| `--tls-cert <path>` | PFX/P12 证书，或需要配合 `--tls-key` 使用的 PEM/CRT 证书 |
-| `--tls-key <path>` | PEM/CRT 证书私钥 |
-| `--tls-cert-password <pwd>` | PFX/P12 密码，可为空 |
-| `--allow-insecure` | 允许非回环地址上的明文监听，仅供受信网络临时调试 |
-| `--console` / `--no-console` | 强制开启或关闭本机交互式管理控制台 |
-| `--serve-webui <dir>` | 托管静态 WebUI，并启用 SPA 回退 |
-| `--backup-dir <path>` | 自定义备份目录，默认为 `<data-dir>/backups` |
-| `--backup-interval-hours <n>` | 自动备份间隔，默认 24 小时 |
-| `--backup-retain <n>` | 自动备份保留数量，默认 7 |
-| `--no-backup` | 关闭定时备份 |
+| `--config <path>` / `-c <path>` | 指定配置文件（默认 `<可执行文件目录>/config.yml`） |
+| `--tls-generate <dir>` | 生成自签证书与私钥后退出（安装程序使用） |
+| `--tls-generate-host <list>` | 自签证书附加的主机名 / IP，逗号分隔 |
+| `--tls-generate-days <n>` | 自签证书有效期天数，默认 3650 |
 | `--new-invite <role>` | 签发一次性邀请码后退出 |
 | `--admin-user <name> --admin-password <pwd>` | 创建或重置管理员后继续启动；密码至少 8 位 |
 | `--admin-only` | 配合管理员账号参数使用，只写入账号后退出 |
-| `--debug` | 输出帧、握手及机器可读的 `OCEDITOR_READY` 诊断信息 |
-| `--help` | 显示完整帮助 |
+| `--help` / `-h` | 显示完整帮助 |
 
 ### 使用 TLS
 
-使用 PEM 证书和私钥启动：
+在 `config.yml` 中配置 PEM 证书和私钥（相对路径相对可执行文件目录，也可写绝对路径）：
 
-```powershell
-dotnet run -c Release -- `
-  --host 0.0.0.0 --port 4318 `
-  --data-dir .\data `
-  --tls-cert .\cert.pem --tls-key .\key.pem
+```yaml
+host: 0.0.0.0
+port: 4318
+data-dir: ./data
+tls-cert: ./cert.pem
+tls-key: ./key.pem
 ```
 
-PFX/P12 证书不需要 `--tls-key`：
+PFX/P12 证书不需要 `tls-key`：
 
-```powershell
-oceditor-server --host 0.0.0.0 --port 4318 --data-dir .\data `
-  --tls-cert .\server.pfx --tls-cert-password '<密码>'
+```yaml
+tls-cert: ./server.pfx
+tls-cert-password: '<密码>'
 ```
 
 也可以在 nginx、Caddy 或 frp 等反向代理处终止 TLS，并让服务端只监听 `127.0.0.1`。只有当客户端确实支持信任该自签证书时，才应把自签证书直接交给客户端使用。
