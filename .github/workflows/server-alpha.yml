@@ -1,0 +1,71 @@
+name: Server Alpha
+
+on:
+  push:
+    branches: [alpha]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: server-alpha
+  cancel-in-progress: true
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve alpha version
+        id: version
+        shell: pwsh
+        run: |
+          $match = Select-String -Path .\OcEditor.Server.csproj -Pattern "<Version>([^<]+)</Version>" | Select-Object -First 1
+          if (-not $match) { throw "无法确定服务端版本号" }
+          $version = $match.Matches[0].Groups[1].Value.Trim()
+          $alphaVersion = "$version-alpha"
+          "version=$alphaVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "version=$alphaVersion"
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Generate release notes
+        run: node scripts/changelog.mjs --channel alpha --output release-notes.md
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          .\build.ps1 -Installer -Version "${{ steps.version.outputs.version }}"
+
+      - name: Update rolling alpha tag
+        shell: pwsh
+        run: |
+          git tag -f alpha
+          git push --force origin refs/tags/alpha
+
+      - name: Publish alpha prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: alpha
+          name: OCEditor Server Alpha
+          body_path: release-notes.md
+          prerelease: true
+          make_latest: false
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/installer/*.exe
+            dist/installer/*.sha256

@@ -112,7 +112,15 @@ oceditor-server --host 0.0.0.0 --port 4318 --data-dir .\data `
 
 脚本会先执行自包含单文件发布，再在仓库内 `dist/installer/` 生成 `oceditor-server-<版本>-win-x64.exe` 及对应的 `.sha256` 文件。
 
-推送 `server-v*` 标签（例如 `server-v0.3.1`）后，GitHub Actions 会自动编译并发布 Release（安装包与校验文件）；推送到 `main` 或提交 PR 时只编译并上传构建产物。也可以手动运行 `.\installer\build-installer.ps1`。
+推送 `server-v*` 标签（例如 `server-v0.3.1`）后，GitHub Actions 会自动编译并发布稳定版 Release（安装包与校验文件）；推送到 `main` 或提交 PR 时只编译并上传构建产物。也可以手动运行 `.\installer\build-installer.ps1`。
+
+`alpha` 分支是独立预发布通道：每次推送到 `alpha` 会触发 `.github/workflows/server-alpha.yml`，构建 `0.3.1-alpha` 形式的预发布安装包，强制覆盖滚动 tag `alpha` 并更新对应的 prerelease 资产。稳定版与 Alpha 的 Release 正文由 `scripts/changelog.mjs` 生成：脚本优先读取 `CHANGELOG.md` 中对应 tag 的版本段，缺少时按提交自动分组生成。发布稳定版前可执行：
+
+```powershell
+node .\scripts\changelog.mjs --tag server-v0.3.2 --write
+```
+
+然后按需人工润色 `CHANGELOG.md` 中该版本段并提交，再打稳定 tag。
 
 ## 升级与数据库迁移
 
