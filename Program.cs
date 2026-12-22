@@ -82,8 +82,8 @@ public sealed class ServerConfig
           port: 4318                       监听端口，0 表示随机端口
           data-dir: ./data                 数据目录（数据库、资产、备份）
           allow-insecure: false            允许非回环监听且不套 TLS（有明文风险，仅限受信内网；与 tls-cert 互斥）
-          allowed-hosts: []                额外允许的 Host 头主机名（列表；用于反代/自定义域名）
-          allowed-origins: []              额外允许的浏览器 Origin（列表；用于 GitHub Pages 等跨源 WebUI）
+          allowed-hosts: []                额外允许的 Host 头主机名（列表，只写主机名，如 frp-gap.com；用于反代/自定义域名）
+          allowed-origins: [https://oceditor.github.io]  额外允许的浏览器 Origin（列表，需含协议；默认允许官方 WebUI）
           tls-cert: ""                     服务器证书：.pfx/.p12，或 .pem/.crt（需同时配置 tls-key）
           tls-key: ""                      PEM/CRT 证书的私钥文件
           tls-cert-password: ""            PFX 证书密码（可空）
@@ -891,7 +891,7 @@ internal sealed class RpcEndpoint
         host is "localhost" or "127.0.0.1" or "::1" or "[::1]" || host.EndsWith(".localhost", StringComparison.Ordinal) ||
         System.Text.RegularExpressions.Regex.IsMatch(host, "^127(\\.\\d{1,3}){3}$");
 
-    /// <summary>Host 白名单：回环名、任意 IP 字面量、监听主机与 --allowed-hosts；防 DNS rebinding。</summary>
+    /// <summary>Host 白名单：回环名、任意 IP 字面量、监听主机与 config.yml 的 allowed-hosts；防 DNS rebinding。</summary>
     private static bool IsAllowedHost(ServerConfig config, bool loopbackPeer, string? rawHost)
     {
         var host = (rawHost ?? string.Empty).Trim().ToLowerInvariant().TrimEnd('.');
@@ -913,7 +913,7 @@ internal sealed class RpcEndpoint
         return false;
     }
 
-    /// <summary>Origin 白名单：无 Origin（非浏览器客户端）放行；浏览器 Origin 必须同主机、回环源或显式 --allowed-origins。</summary>
+    /// <summary>Origin 白名单：无 Origin（非浏览器客户端）放行；浏览器 Origin 必须同主机、回环源或 config.yml 的 allowed-origins。</summary>
     private static bool IsAllowedOrigin(string? originHeader, string? requestHost, ServerConfig config)
     {
         if (string.IsNullOrWhiteSpace(originHeader)) return true;

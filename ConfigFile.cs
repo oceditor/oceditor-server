@@ -44,9 +44,11 @@ internal sealed class ConfigFile
         # 非回环地址是否允许不套 TLS 的明文监听（有明文风险，仅限受信内网）
         allow-insecure: false
         # 额外允许的 Host 头主机名（防 DNS rebinding；用于反代/自定义域名）
+        # 只写主机名，不带协议和端口，例如：allowed-hosts: [example.com]
         allowed-hosts: []
-        # 额外允许的浏览器 Origin（用于跨源 WebUI）
-        allowed-origins: []
+        # 额外允许的浏览器 Origin（用于跨源 WebUI，需包含 http:// 或 https://）
+        # 官方 WebUI（https://oceditor.github.io/oceditor-webui）的 Origin 默认允许
+        allowed-origins: [https://oceditor.github.io]
 
         # TLS 证书：.pfx/.p12，或 .pem/.crt（需同时配置 tls-key）
         tls-cert: ""

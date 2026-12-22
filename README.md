@@ -148,8 +148,8 @@ OCEditor 是本地优先的 OC（原创角色）与世界观创作工作台，�
 | `port` | `4318` | 监听端口；`0` 表示由系统分配随机端口 |
 | `data-dir` | `./data` | 数据库、资产和默认备份所在目录 |
 | `allow-insecure` | `false` | 允许非回环地址上的明文监听，仅供受信网络临时调试 |
-| `allowed-hosts` | `[]` | 额外允许的 Host 头主机名列表（反代/自定义域名） |
-| `allowed-origins` | `[]` | 额外允许的浏览器 Origin 列表（跨源 WebUI） |
+| `allowed-hosts` | `[]` | 额外允许的 Host 头主机名列表（反代/自定义域名；只写主机名，不带协议和端口，例如 `example.com`） |
+| `allowed-origins` | `[https://oceditor.github.io]` | 额外允许的浏览器 Origin 列表（跨源 WebUI；需包含协议，默认放行官方 WebUI） |
 | `tls-cert` | `""` | PFX/P12 证书，或需要配合 `tls-key` 使用的 PEM/CRT 证书 |
 | `tls-key` | `""` | PEM/CRT 证书私钥 |
 | `tls-cert-password` | `""` | PFX/P12 密码，可为空 |
