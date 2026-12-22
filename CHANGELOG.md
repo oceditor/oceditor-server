@@ -2,7 +2,7 @@
 
 本文件记录面向用户的版本更新，由 `scripts/changelog.mjs` 生成，发布前可人工润色。
 
-<!-- changelog:server-v0.3.1:start -->
+<!-- changelog:0.3.1:start -->
 ## 0.3.1
 
 ### 重要变更
@@ -37,4 +37,4 @@
 - 内置协议共享项目并完善发布工作流
 - 更新协议库项目引用路径
 - 归档 TS 服务端代码，移出 pnpm 工作区
-<!-- changelog:server-v0.3.1:end -->
+<!-- changelog:0.3.1:end -->

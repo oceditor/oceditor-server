@@ -23,9 +23,6 @@ if (-not $SkipPublish) {
     if (Test-Path $publishDir) { Remove-Item $publishDir -Recurse -Force }
     New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
     dotnet publish $csproj -c $Configuration -r win-x64 --self-contained true `
-        -p:PublishSingleFile=true `
-        -p:IncludeNativeLibrariesForSelfExtract=true `
-        -p:EnableCompressionInSingleFile=true `
         -p:DebugType=None `
         -p:DebugSymbols=false `
         -o $publishDir
@@ -34,9 +31,6 @@ if (-not $SkipPublish) {
     # Also publish the standalone migration tool next to the server executable.
     $migrateProject = Join-Path $packageRoot "migrate\OcEditor.Migrate.csproj"
     dotnet publish $migrateProject -c $Configuration -r win-x64 --self-contained true `
-        -p:PublishSingleFile=true `
-        -p:IncludeNativeLibrariesForSelfExtract=true `
-        -p:EnableCompressionInSingleFile=true `
         -p:DebugType=None `
         -p:DebugSymbols=false `
         -o $publishDir

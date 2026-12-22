@@ -25,9 +25,6 @@ $publishArgs = @(
     "-c", $Configuration,
     "-r", "win-x64",
     "--self-contained", "true",
-    "-p:PublishSingleFile=true",
-    "-p:IncludeNativeLibrariesForSelfExtract=true",
-    "-p:EnableCompressionInSingleFile=true",
     "-p:DebugType=None",
     "-p:DebugSymbols=false",
     "-o", $publishDir
@@ -44,9 +41,6 @@ $migratePublishArgs = @(
     "-c", $Configuration,
     "-r", "win-x64",
     "--self-contained", "true",
-    "-p:PublishSingleFile=true",
-    "-p:IncludeNativeLibrariesForSelfExtract=true",
-    "-p:EnableCompressionInSingleFile=true",
     "-p:DebugType=None",
     "-p:DebugSymbols=false",
     "-o", $publishDir

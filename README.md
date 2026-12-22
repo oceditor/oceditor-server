@@ -14,7 +14,7 @@ OCEditor 的 .NET 8 自托管服务端，为 Windows、Android 和 Web 客户端
 ### 方式一：Windows 安装包（推荐）
 
 1. 打开 [Releases](https://github.com/oceditor/oceditor-server/releases)，下载 `oceditor-server-<版本>-win-x64.exe` 及对应的 `.sha256` 校验文件。
-2. 运行安装程序，按向导选择安装位置、网络访问方式（本机或局域网）、TLS 证书和管理员账号。安装程序会在安装目录生成 `config.yml`，数据默认放在安装目录下的 `data/`。安装包内是自包含的 x64 单文件程序，无需另装 .NET 运行时。
+2. 运行安装程序，按向导选择安装位置、网络访问方式（本机或局域网）、TLS 证书和管理员账号。安装程序会在安装目录生成 `config.yml`，数据默认放在安装目录下的 `data/`。安装包内是自包含的 x64 程序目录，无需另装 .NET 运行时。
 3. 启动后，在客户端或 WebUI 中连接 `ws://127.0.0.1:4318/ws/v2`（启用 TLS 时为 `wss://`）。
 
 安装程序会把服务端注册为 Windows 服务（服务名 `OCEditorServer`），升级时会先停止旧服务再执行迁移。
@@ -248,8 +248,8 @@ tls-cert-password: '<密码>'
 .\build.ps1 -Installer
 ```
 
-脚本会先执行自包含单文件发布，再在仓库内 `dist/installer/` 生成 `oceditor-server-<版本>-win-x64.exe` 及对应的 `.sha256` 文件；也可以手动运行 `.\installer\build-installer.ps1`。
+脚本会先执行自包含发布，再在仓库内 `dist/installer/` 生成 `oceditor-server-<版本>-win-x64.exe` 及对应的 `.sha256` 文件；也可以手动运行 `.\installer\build-installer.ps1`。
 
-- 推送 `server-v*` 标签（例如 `server-v0.3.1`）后，GitHub Actions 会自动编译并发布稳定版 Release（安装包与校验文件）；推送到 `main` 或提交 PR 时只编译并上传构建产物。
+- 推送 `server-<版本>` 标签（例如 `server-0.3.1`）后，GitHub Actions 会自动编译并发布稳定版 Release（安装包与校验文件）；推送到 `main` 或提交 PR 时只编译并上传构建产物。
 - `alpha` 分支是独立预发布通道：每次推送到 `alpha` 会触发 `.github/workflows/server-alpha.yml`，构建 `0.3.1-alpha` 形式的预发布安装包，强制覆盖滚动 tag `alpha` 并更新对应的 prerelease 资产。
-- 稳定版与 Alpha 的 Release 正文由 `scripts/changelog.mjs` 生成：优先读取 `CHANGELOG.md` 中对应 tag 的版本段，缺少时按提交自动分组生成。发布稳定版前可执行 `node .\scripts\changelog.mjs --tag server-v0.3.2 --write`，按需人工润色 `CHANGELOG.md` 后提交，再打稳定 tag。
+- 稳定版与 Alpha 的 Release 正文由 `scripts/changelog.mjs` 生成：优先读取 `CHANGELOG.md` 中对应 tag 的版本段，缺少时按提交自动分组生成。发布稳定版前可执行 `node .\scripts\changelog.mjs --tag server-0.3.2 --write`，按需人工润色 `CHANGELOG.md` 后提交，再打稳定 tag。

@@ -38,7 +38,7 @@ const USAGE = `用法：
   node scripts/changelog.mjs --channel alpha [--from <ref>] [--to <ref>] [--output <path>]
 
 选项：
-  --tag <tag>           稳定发布 tag（如 server-v0.3.2 / client-v0.3.2 / v0.4.0）
+  --tag <tag>           稳定发布 tag（如 server-0.3.2 / client-0.3.2 / 0.4.0）
   --channel alpha       Alpha 滚动发布模式
   --from <ref>          手动指定起始提交（不含）
   --to <ref>            结束提交，默认 HEAD
@@ -81,22 +81,50 @@ function git(args) {
 }
 
 function detectTagPrefix() {
-  if (existsSync(path.join(repoRoot, 'OcEditor.Server.csproj'))) return 'server-v'
-  if (existsSync(path.join(repoRoot, 'windows', 'OcEditor.Windows', 'OcEditor.Windows.csproj'))) return 'client-v'
-  return 'v'
+  if (existsSync(path.join(repoRoot, 'OcEditor.Server.csproj'))) return 'server-'
+  if (existsSync(path.join(repoRoot, 'windows', 'OcEditor.Windows', 'OcEditor.Windows.csproj'))) return 'client-'
+  return ''
 }
 
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+function compareVersions(a, b) {
+  const [aCore, aPre] = a.split(/-(.*)/s)
+  const [bCore, bPre] = b.split(/-(.*)/s)
+  const aParts = aCore.split('.').map(Number)
+  const bParts = bCore.split('.').map(Number)
+  for (let i = 0; i < 3; i += 1) {
+    if (aParts[i] !== bParts[i]) return aParts[i] - bParts[i]
+  }
+  if (aPre && !bPre) return -1
+  if (!aPre && bPre) return 1
+  return (aPre ?? '').localeCompare(bPre ?? '')
+}
+
 function listStableTags(prefix, to, excludeTag) {
-  const output = git(['tag', '--merged', to, '--list', `${prefix}*`, '--sort=-v:refname']).trim()
-  const versionPattern = new RegExp(`^${escapeRegExp(prefix)}\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$`)
-  return output
+  const output = git(['tag', '--merged', to, '--list', `${prefix}*`]).trim()
+  const versionPattern = new RegExp(`^${escapeRegExp(prefix)}v?(\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)$`)
+  const items = output
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((tag) => tag && tag !== excludeTag && tag !== 'alpha' && versionPattern.test(tag))
+    .filter((tag) => tag && tag !== 'alpha')
+    .map((tag) => {
+      const match = tag.match(versionPattern)
+      if (!match) return null
+      return { tag, version: match[1], legacy: prefix ? tag.startsWith(`${prefix}v`) : tag.startsWith('v') }
+    })
+    .filter((item) => item && item.tag !== excludeTag)
+  items.sort((a, b) => compareVersions(b.version, a.version) || Number(a.legacy) - Number(b.legacy))
+  const seen = new Set()
+  return items
+    .filter((item) => {
+      if (seen.has(item.version)) return false
+      seen.add(item.version)
+      return true
+    })
+    .map((item) => item.tag)
 }
 
 function isReleaseCommit(subject, type) {
@@ -161,7 +189,9 @@ function renderGroups(groups, emptyMessage) {
 }
 
 function versionFromTag(tag, prefix) {
-  return tag.startsWith(prefix) ? tag.slice(prefix.length) : tag
+  let version = tag.startsWith(prefix) ? tag.slice(prefix.length) : tag
+  if (version.startsWith('v')) version = version.slice(1)
+  return version
 }
 
 function sectionMarkers(tag) {
@@ -257,12 +287,13 @@ function main() {
   }
 
   const tag = options.tag
+  const version = versionFromTag(tag, prefix)
   const existingContent = existsSync(changelogPath) ? readFileSync(changelogPath, 'utf8') : ''
-  const existingSection = existingContent ? extractSection(existingContent, tag) : null
+  const existingSection = existingContent ? extractSection(existingContent, version) : null
 
   if (existingSection && (!options.write || !options.force)) {
     if (options.write) {
-      console.log(`CHANGELOG.md 已存在 ${tag} 版本段，未覆盖；如需重新生成请加 --force。`)
+      console.log(`CHANGELOG.md 已存在 ${version} 版本段，未覆盖；如需重新生成请加 --force。`)
     }
     emit(existingSection, options.output)
     return
@@ -271,16 +302,15 @@ function main() {
   const base = options.from ?? listStableTags(prefix, toRef, tag)[0] ?? null
   const commits = readCommits(base, toRef)
   const groups = collectGroups(commits)
-  const version = versionFromTag(tag, prefix)
   const rendered = renderGroups(groups, '本版本仅包含内部维护变更。')
   const body = `## ${version}\n\n${rendered}`
 
   if (options.write) {
-    const result = writeChangelog(tag, body, options.force)
+    const result = writeChangelog(version, body, options.force)
     if (options.output) {
       emit(result.body, options.output)
     } else {
-      console.log(`已写入 CHANGELOG.md 的 ${tag} 版本段。`)
+      console.log(`已写入 CHANGELOG.md 的 ${version} 版本段。`)
     }
     return
   }
