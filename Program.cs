@@ -51,7 +51,7 @@ public sealed class ServerConfig
     /// <summary>额外允许的浏览器 Origin（逗号分隔，如 https://user.github.io）。</summary>
     public string[] AllowedOrigins { get; private init; } = Array.Empty<string>();
 
-    public const string Version = "0.3.0";
+    public const string Version = "0.3.1";
     public const int ApiVersion = 2;
 
     private static string DefaultDataDir()
@@ -62,7 +62,7 @@ public sealed class ServerConfig
     }
 
     public const string Usage = """
-        oceditor-server (C#) 0.3.0
+        oceditor-server (C#) 0.3.1
           --host <addr>        默认 127.0.0.1
           --port <n>           默认 4318，0 表示随机端口
           --data-dir <path>    数据目录

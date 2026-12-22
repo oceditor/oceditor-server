@@ -1,5 +1,5 @@
 ﻿#ifndef MyVersion
-  #define MyVersion "0.3.0"
+  #define MyVersion "0.3.1"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist\server"

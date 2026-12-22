@@ -112,7 +112,7 @@ oceditor-server --host 0.0.0.0 --port 4318 --data-dir .\data `
 
 脚本会先执行自包含单文件发布，再在仓库内 `dist/installer/` 生成 `oceditor-server-<版本>-win-x64.exe` 及对应的 `.sha256` 文件。
 
-推送 `server-v*` 标签（例如 `server-v0.3.0`）后，GitHub Actions 会自动编译并发布 Release（安装包与校验文件）；推送到 `main` 或提交 PR 时只编译并上传构建产物。也可以手动运行 `.\installer\build-installer.ps1`。
+推送 `server-v*` 标签（例如 `server-v0.3.1`）后，GitHub Actions 会自动编译并发布 Release（安装包与校验文件）；推送到 `main` 或提交 PR 时只编译并上传构建产物。也可以手动运行 `.\installer\build-installer.ps1`。
 
 ## 常见问题
 

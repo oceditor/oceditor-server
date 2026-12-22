@@ -16,7 +16,7 @@ $iss = Join-Path $PSScriptRoot "oceditor-server.iss"
 if ([string]::IsNullOrWhiteSpace($Version)) {
     $match = Select-String -Path $csproj -Pattern '<Version>([^<]+)</Version>' | Select-Object -First 1
     if ($match) { $Version = $match.Matches[0].Groups[1].Value.Trim() }
-    if ([string]::IsNullOrWhiteSpace($Version)) { $Version = "0.3.0" }
+    if ([string]::IsNullOrWhiteSpace($Version)) { $Version = "0.3.1" }
 }
 
 if (-not $SkipPublish) {
