@@ -137,7 +137,8 @@ public sealed partial class Store
             ["workId"] = RowString(row, "work_id"),
             ["nodeType"] = folder ? "folder" : "article",
             ["order"] = ToLong(row.GetValueOrDefault("order_num")),
-            ["childCount"] = LongOr(row.GetValueOrDefault("child_count"), 0L)
+            ["childCount"] = LongOr(row.GetValueOrDefault("child_count"), 0L),
+            ["nodeRevision"] = LongOr(row.GetValueOrDefault("node_revision"), 1L)
         };
         var parentId = RowString(row, "parent_id");
         if (parentId.Length > 0) summary["parentId"] = parentId;
