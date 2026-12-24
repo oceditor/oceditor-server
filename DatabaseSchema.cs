@@ -5,11 +5,11 @@ public sealed record ColumnSpec(string Name, string AddDefinition);
 
 /// <summary>
 /// SQLite 结构，必须与 packages/oceditor-server/src/db/schema.ts 逐字一致（schema v3）。
-/// 目标 user_version 为 8；服务端与独立迁移程序共用本文件，禁止各自维护副本。
+/// 目标 user_version 为 9；服务端与独立迁移程序共用本文件，禁止各自维护副本。
 /// </summary>
 public static class DatabaseSchema
 {
-    public const int Version = 8;
+    public const int Version = 9;
 
     /// <summary>可安全放进事务内执行的建表/建索引语句（不含 PRAGMA）。</summary>
     public const string Ddl = """
@@ -34,11 +34,45 @@ public static class DatabaseSchema
           text_blob TEXT NOT NULL DEFAULT '',
           revision INTEGER NOT NULL DEFAULT 1,
           updated_at TEXT NOT NULL,
+          work_id TEXT NOT NULL DEFAULT '',
+          parent_id TEXT NOT NULL DEFAULT '',
+          order_num INTEGER NOT NULL DEFAULT 0,
+          title TEXT NOT NULL DEFAULT '',
+          summary_text TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT '',
+          tags_json TEXT NOT NULL DEFAULT '[]',
+          category_id TEXT NOT NULL DEFAULT '',
+          word_count INTEGER NOT NULL DEFAULT 0,
+          node_type TEXT NOT NULL DEFAULT '',
+          target_kind TEXT NOT NULL DEFAULT '',
+          target_id TEXT NOT NULL DEFAULT '',
+          template_id TEXT NOT NULL DEFAULT '',
+          chart_target_key TEXT NOT NULL DEFAULT '',
+          currency_json TEXT NOT NULL DEFAULT '{}',
+          deleted_at TEXT,
           PRIMARY KEY (project_id, kind, id)
         );
 
         CREATE INDEX IF NOT EXISTS idx_entities_kind ON entities(project_id, kind);
         CREATE INDEX IF NOT EXISTS idx_entities_updated ON entities(project_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_entities_tree ON entities(project_id, kind, work_id, parent_id, order_num, id);
+        CREATE INDEX IF NOT EXISTS idx_entities_work_updated ON entities(project_id, work_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_entities_target ON entities(project_id, target_kind, target_id);
+        CREATE INDEX IF NOT EXISTS idx_entities_chart_target ON entities(project_id, kind, chart_target_key, template_id);
+        CREATE INDEX IF NOT EXISTS idx_entities_template ON entities(project_id, kind, template_id);
+        CREATE INDEX IF NOT EXISTS idx_entities_kind_updated ON entities(project_id, kind, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_entities_title ON entities(project_id, work_id, title);
+
+        CREATE TABLE IF NOT EXISTS article_links (
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          target_key TEXT NOT NULL,
+          source_kind TEXT NOT NULL,
+          source_id TEXT NOT NULL,
+          source_title TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY (project_id, target_key, source_kind, source_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_article_links_source ON article_links(project_id, source_kind, source_id);
 
         CREATE TABLE IF NOT EXISTS assets (
           id TEXT PRIMARY KEY,
@@ -258,7 +292,21 @@ public static class DatabaseSchema
             {
                 new("project_id", "TEXT NOT NULL"), new("kind", "TEXT NOT NULL"), new("id", "TEXT NOT NULL"),
                 new("data_json", "TEXT NOT NULL"), new("text_blob", "TEXT NOT NULL DEFAULT ''"),
-                new("revision", "INTEGER NOT NULL DEFAULT 1"), new("updated_at", "TEXT NOT NULL")
+                new("revision", "INTEGER NOT NULL DEFAULT 1"), new("updated_at", "TEXT NOT NULL"),
+                new("work_id", "TEXT NOT NULL DEFAULT ''"), new("parent_id", "TEXT NOT NULL DEFAULT ''"),
+                new("order_num", "INTEGER NOT NULL DEFAULT 0"), new("title", "TEXT NOT NULL DEFAULT ''"),
+                new("summary_text", "TEXT NOT NULL DEFAULT ''"), new("status", "TEXT NOT NULL DEFAULT ''"),
+                new("tags_json", "TEXT NOT NULL DEFAULT '[]'"), new("category_id", "TEXT NOT NULL DEFAULT ''"),
+                new("word_count", "INTEGER NOT NULL DEFAULT 0"), new("node_type", "TEXT NOT NULL DEFAULT ''"),
+                new("target_kind", "TEXT NOT NULL DEFAULT ''"), new("target_id", "TEXT NOT NULL DEFAULT ''"),
+                new("template_id", "TEXT NOT NULL DEFAULT ''"), new("chart_target_key", "TEXT NOT NULL DEFAULT ''"),
+                new("currency_json", "TEXT NOT NULL DEFAULT '{}'"), new("deleted_at", "TEXT")
+            },
+            ["article_links"] = new ColumnSpec[]
+            {
+                new("project_id", "TEXT NOT NULL"), new("target_key", "TEXT NOT NULL"),
+                new("source_kind", "TEXT NOT NULL"), new("source_id", "TEXT NOT NULL"),
+                new("source_title", "TEXT NOT NULL DEFAULT ''")
             },
             ["assets"] = new ColumnSpec[]
             {
@@ -367,6 +415,8 @@ public static class DatabaseSchema
     public static readonly string[] RequiredIndexes =
     {
         "idx_entities_kind", "idx_entities_updated", "idx_assets_project", "idx_assets_sha",
+        "idx_entities_tree", "idx_entities_work_updated", "idx_entities_target", "idx_entities_chart_target",
+        "idx_entities_template", "idx_entities_kind_updated", "idx_entities_title", "idx_article_links_source",
         "idx_snapshots_project", "idx_commits_project", "idx_commits_branch", "idx_branches_project",
         "idx_tokens_user", "idx_tokens_device", "idx_project_members_user",
         "idx_audit_at", "idx_audit_project", "idx_audit_actor", "idx_idempotency_expires"

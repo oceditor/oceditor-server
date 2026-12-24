@@ -53,8 +53,10 @@ public sealed class ServerConfig
     /// <summary>额外允许的浏览器 Origin（逗号分隔，如 https://user.github.io）。</summary>
     public string[] AllowedOrigins { get; private init; } = Array.Empty<string>();
 
-    public const string Version = "0.3.1";
+    public const string Version = "0.3.3";
     public const int ApiVersion = 2;
+    /// <summary>HELLO_ACK.caps 位 1：支持 content.* 按需内容接口。</summary>
+    public const int ContentV1 = 1 << 1;
 
     private static readonly HashSet<string> KnownConfigKeys = new(StringComparer.Ordinal)
     {
@@ -1308,8 +1310,8 @@ internal sealed class Session
             ["schemaHash"] = DataContractVersion,
             ["server"] = server,
             ["modOps"] = new List<object?>(),
-            // caps 位 0 = 支持账号与会话（客户端据此显示登录入口）
-            ["caps"] = hasAccounts ? 1 : 0,
+            // caps 位 0 = 支持账号与会话（客户端据此显示登录入口）；位 1 = 支持 content.* 按需内容接口
+            ["caps"] = (hasAccounts ? 1 : 0) | ServerConfig.ContentV1,
             // 所有连接（含回环）都要求登录；空库只能通过回环引导码或本机控制台建号
             ["auth"] = authInfo
         };
@@ -2798,7 +2800,7 @@ internal sealed class Session
                 var current = RequireCurrentUser();
                 var isAdmin = current.Role == Roles.ServerAdminKey;
                 var access = _access.Ensure(id, current.Id, ProjectAccess.Read, isAdmin);
-                var project = _store.GetProject(id);
+                var project = _store.GetProject(id, OptionalString(payload, "contentMode"));
                 if (project is Dictionary<string, object?> map) map["access"] = access;
                 return project;
             }
@@ -3108,6 +3110,59 @@ internal sealed class Session
                     OptionalString(payload, "userId"),
                     OptionalString(payload, "action"),
                     OptionalString(payload, "result"));
+
+            case ProtocolConstants.OpIds.ContentShell:
+                return _store.GetContentShell(RequireString(payload, "id"));
+
+            case ProtocolConstants.OpIds.ContentList:
+            {
+                var id = RequireString(payload, "id");
+                var query = payload.GetValueOrDefault("query") as Dictionary<string, object?> ?? payload;
+                return _store.ListArticles(id, query);
+            }
+
+            case ProtocolConstants.OpIds.ContentGet:
+                return _store.GetArticle(
+                    RequireString(payload, "id"),
+                    RequireString(payload, "kind"),
+                    RequireString(payload, "targetId"));
+
+            case ProtocolConstants.OpIds.ContentCommit:
+            {
+                var id = RequireString(payload, "id");
+                var batch = payload.GetValueOrDefault("batch") as Dictionary<string, object?> ?? payload;
+                return _store.CommitContent(id, batch);
+            }
+
+            case ProtocolConstants.OpIds.ContentSearch:
+            {
+                var id = RequireString(payload, "id");
+                var query = payload.GetValueOrDefault("query") as Dictionary<string, object?> ?? payload;
+                return _store.SearchArticles(id, query);
+            }
+
+            case ProtocolConstants.OpIds.ContentLocate:
+                return _store.LocateArticle(
+                    RequireString(payload, "id"),
+                    RequireString(payload, "kind"),
+                    RequireString(payload, "targetId"));
+
+            case ProtocolConstants.OpIds.ContentBacklinks:
+            {
+                var id = RequireString(payload, "id");
+                var target = payload.GetValueOrDefault("target") as Dictionary<string, object?> ?? payload;
+                return _store.Backlinks(id, target);
+            }
+
+            case ProtocolConstants.OpIds.ContentChartTemplates:
+                return _store.ListChartTemplates(RequireString(payload, "id"));
+
+            case ProtocolConstants.OpIds.ContentCharts:
+            {
+                var id = RequireString(payload, "id");
+                var query = payload.GetValueOrDefault("query") as Dictionary<string, object?> ?? payload;
+                return _store.ListCharts(id, query);
+            }
 
             case ProtocolConstants.OpIds.AdminInvitesList:
                 return _admin.ListInvites();

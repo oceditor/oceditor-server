@@ -19,7 +19,7 @@ public sealed class RpcException : Exception
 }
 
 /// <summary>工程领域存储：SQLite 读写与 TS 版 SqliteStore 语义保持一致。</summary>
-public sealed class Store : IDisposable
+public sealed partial class Store : IDisposable
 {
     private const string DefaultBranchName = "main";
     private const int HistoryLimit = 300;
@@ -38,12 +38,18 @@ public sealed class Store : IDisposable
         ["relation"] = "relations",
         ["event"] = "events",
         ["map"] = "maps",
-        ["document"] = "documents"
+        ["document"] = "documents",
+        ["work"] = "works",
+        ["workNode"] = "workNodes",
+        ["currency"] = "currencies",
+        ["chartTemplate"] = "chartTemplates",
+        ["chart"] = "charts"
     };
 
     private static readonly string[] Collections =
     {
-        "characters", "worldEntries", "relations", "events", "maps", "documents"
+        "characters", "worldEntries", "relations", "events", "maps", "documents",
+        "works", "workNodes", "currencies", "chartTemplates", "charts"
     };
 
     private readonly Database _db;
@@ -76,7 +82,7 @@ public sealed class Store : IDisposable
         var where = trash ? "p.deleted_at IS NOT NULL" : "p.deleted_at IS NULL";
         var order = trash ? "p.deleted_at DESC" : "p.updated_at DESC";
         var rows = _db.Query($"""
-            SELECT p.*, (SELECT COUNT(*) FROM entities e WHERE e.project_id = p.id) AS entity_count
+            SELECT p.*, (SELECT COUNT(*) FROM entities e WHERE e.project_id = p.id AND e.kind NOT IN ('work','workNode')) AS entity_count
             FROM projects p WHERE {where} ORDER BY {order}
             """);
         return rows.Select(row => (object?)ToProjectMeta(row)).ToList();
@@ -100,6 +106,7 @@ public sealed class Store : IDisposable
             ("$settings", ProjectDefaults.SettingsJson),
             ("$createdAt", now),
             ("$updatedAt", now));
+        ContentSupport.EnsureProjectContent(_db, id, now);
 
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -114,9 +121,11 @@ public sealed class Store : IDisposable
         };
     }
 
-    public object GetProject(string id)
+    public object GetProject(string id, string? contentMode = null)
     {
         var row = RequireProject(id);
+        ContentSupport.EnsureProjectContent(_db, id);
+        var metadata = string.Equals(contentMode, "metadata", StringComparison.Ordinal);
         var entities = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var collection in Collections) entities[collection] = new List<object?>();
 
@@ -127,7 +136,21 @@ public sealed class Store : IDisposable
         {
             var kind = RowString(entityRow, "kind");
             if (!KindToCollection.TryGetValue(kind, out var collection)) continue;
+            if (metadata && kind is "currency" or "chartTemplate" or "chart") continue;
             var parsed = JsonValues.Parse(RowString(entityRow, "data_json"));
+            if (metadata && parsed is Dictionary<string, object?> entityMap)
+            {
+                if (kind == "document")
+                {
+                    entityMap["content"] = new Dictionary<string, object?> { ["type"] = "doc", ["content"] = new List<object?>() };
+                    entityMap["contentText"] = string.Empty;
+                }
+                else if (kind == "worldEntry")
+                {
+                    entityMap["body"] = new Dictionary<string, object?> { ["type"] = "doc", ["content"] = new List<object?>() };
+                    entityMap["bodyText"] = string.Empty;
+                }
+            }
             ((List<object?>)entities[collection]!).Add(parsed);
         }
 
@@ -335,6 +358,7 @@ public sealed class Store : IDisposable
             var revision = currentRevision + 1;
             var committedAt = Ids.NowIso();
 
+            ContentSupport.EnsureProjectContent(_db, id, committedAt);
             foreach (var (kind, entity) in parsedPuts)
             {
                 entity["revision"] = revision;
@@ -354,9 +378,10 @@ public sealed class Store : IDisposable
                     ("$kind", kind),
                     ("$id", entityId),
                     ("$data", JsonValues.Stringify(entity)),
-                    ("$text", DeriveText(kind, entity)),
+                    ("$text", ContentSupport.BuildEntityText(kind, entity)),
                     ("$revision", revision),
                     ("$updatedAt", committedAt));
+                ContentSupport.RefreshEntityColumnsAndLinks(_db, id, kind, entityId, entity);
             }
 
             foreach (var (kind, entityId) in parsedDeletes)
@@ -366,6 +391,7 @@ public sealed class Store : IDisposable
                     ("$projectId", id),
                     ("$kind", kind),
                     ("$id", entityId));
+                ContentSupport.ReplaceEntityLinks(_db, id, kind, entityId, null);
             }
 
             var settingsJson = RowString(row, "settings_json");
@@ -1024,7 +1050,10 @@ public sealed class Store : IDisposable
         var committedAt = Ids.NowIso();
 
         _db.Execute("DELETE FROM entities WHERE project_id = $projectId", ("$projectId", projectId));
+        _db.Execute("DELETE FROM article_links WHERE project_id = $projectId", ("$projectId", projectId));
+        _db.Execute("DELETE FROM meta WHERE key = $key", ("$key", "content.migrated:" + projectId));
         InsertEntitiesFromProject(projectId, restored, revision, committedAt);
+        ContentSupport.EnsureProjectContent(_db, projectId, committedAt);
 
         var name = restored.GetValueOrDefault("name") as string ?? RowString(row, "name");
         var description = restored.GetValueOrDefault("description") as string ?? RowString(row, "description");
@@ -1111,9 +1140,10 @@ public sealed class Store : IDisposable
                     ("$kind", kind),
                     ("$id", entityId),
                     ("$data", JsonValues.Stringify(entity)),
-                    ("$text", DeriveText(kind, entity)),
+                    ("$text", ContentSupport.BuildEntityText(kind, entity)),
                     ("$revision", revision),
                     ("$updatedAt", committedAt));
+                ContentSupport.RefreshEntityColumnsAndLinks(_db, projectId, kind, entityId, entity);
             }
         }
     }
@@ -1423,6 +1453,7 @@ public sealed class Store : IDisposable
                 : new List<Dictionary<string, object?>>();
             DeleteProjectRows(id);
             InsertProject(project);
+            ContentSupport.EnsureProjectContent(_db, id);
             foreach (var member in members)
             {
                 var memberUserId = member.GetValueOrDefault("user_id") as string;
@@ -1585,6 +1616,8 @@ public sealed class Store : IDisposable
     private void DeleteProjectRows(string id)
     {
         _db.Execute("DELETE FROM entities WHERE project_id = $id", ("$id", id));
+        _db.Execute("DELETE FROM article_links WHERE project_id = $id", ("$id", id));
+        _db.Execute("DELETE FROM meta WHERE key = $key", ("$key", "content.migrated:" + id));
         _db.Execute("DELETE FROM assets WHERE project_id = $id", ("$id", id));
         _db.Execute("DELETE FROM snapshots WHERE project_id = $id", ("$id", id));
         _db.Execute("DELETE FROM commits WHERE project_id = $id", ("$id", id));
@@ -1751,6 +1784,7 @@ public sealed class Store : IDisposable
         long total = 0;
         foreach (var collection in Collections)
         {
+            if (collection is "works" or "workNodes") continue;
             if (entities.GetValueOrDefault(collection) is List<object?> list) total += list.Count;
         }
         return total;

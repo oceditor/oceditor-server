@@ -29,6 +29,17 @@ public sealed class Database : IDisposable
         };
         _connection = new Microsoft.Data.Sqlite.SqliteConnection(builder.ToString());
         _connection.Open();
+        // 旧库在创建 v9 新索引前必须先补齐 entities 的新列，否则 Ddl 中的 CREATE INDEX 会失败
+        var hasEntitiesTable = Convert.ToInt64(Scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'entities';") ?? 0L) > 0;
+        if (hasEntitiesTable)
+        {
+            foreach (var spec in DatabaseSchema.TableColumns["entities"])
+            {
+                if (HasColumn("entities", spec.Name)) continue;
+                Execute($"ALTER TABLE entities ADD COLUMN {spec.Name} {spec.AddDefinition};");
+            }
+        }
         Execute(DatabaseSchema.Sql);
         // 老库兼容：补 tokens.device_id 列之后再建索引（索引不能放进首次执行的多语句脚本）
         if (!HasColumn("tokens", "device_id"))

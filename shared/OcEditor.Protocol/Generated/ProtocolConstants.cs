@@ -152,6 +152,15 @@ public static class ProtocolConstants
         public const uint ProjectsMembersCandidates = 61;
         public const uint AdminAuditList = 62;
         public const uint ProjectsAuditList = 63;
+        public const uint ContentShell = 64;
+        public const uint ContentList = 65;
+        public const uint ContentGet = 66;
+        public const uint ContentCommit = 67;
+        public const uint ContentSearch = 68;
+        public const uint ContentLocate = 69;
+        public const uint ContentBacklinks = 70;
+        public const uint ContentChartTemplates = 71;
+        public const uint ContentCharts = 72;
     }
 
     public static class ErrorIds
@@ -253,7 +262,16 @@ public static class ProtocolConstants
         [60] = "projects.members.remove",
         [61] = "projects.members.candidates",
         [62] = "admin.audit.list",
-        [63] = "projects.audit.list"
+        [63] = "projects.audit.list",
+        [64] = "content.shell",
+        [65] = "content.list",
+        [66] = "content.get",
+        [67] = "content.commit",
+        [68] = "content.search",
+        [69] = "content.locate",
+        [70] = "content.backlinks",
+        [71] = "content.chartTemplates",
+        [72] = "content.charts"
     };
 
     public static readonly IReadOnlyDictionary<ushort, string> ErrorNames = new Dictionary<ushort, string>
@@ -351,7 +369,15 @@ public static class ProtocolConstants
         58,
         61,
         62,
-        63
+        63,
+        64,
+        65,
+        66,
+        68,
+        69,
+        70,
+        71,
+        72
     };
 
     public static readonly IReadOnlySet<uint> IdempotentOps = new HashSet<uint>
@@ -378,7 +404,15 @@ public static class ProtocolConstants
         58,
         61,
         62,
-        63
+        63,
+        64,
+        65,
+        66,
+        68,
+        69,
+        70,
+        71,
+        72
     };
 
     /// <summary>server.* 权限映射（由 ops.yaml opMeta 生成，禁止默认放行）。</summary>
@@ -446,7 +480,16 @@ public static class ProtocolConstants
         [60] = "project.owner",
         [61] = "project.owner",
         [62] = "server.audit.read",
-        [63] = "project.owner"
+        [63] = "project.owner",
+        [64] = "project.read",
+        [65] = "project.read",
+        [66] = "project.read",
+        [67] = "project.write",
+        [68] = "project.read",
+        [69] = "project.read",
+        [70] = "project.read",
+        [71] = "project.read",
+        [72] = "project.read"
     };
 
     /// <summary>op 作用域声明（auth/global/project/server），由 ops.yaml opMeta 生成。</summary>
@@ -514,7 +557,16 @@ public static class ProtocolConstants
         [60] = "project",
         [61] = "project",
         [62] = "server",
-        [63] = "project"
+        [63] = "project",
+        [64] = "project",
+        [65] = "project",
+        [66] = "project",
+        [67] = "project",
+        [68] = "project",
+        [69] = "project",
+        [70] = "project",
+        [71] = "project",
+        [72] = "project"
     };
 
     /// <summary>project op 守卫（由 ops.yaml opMeta 生成）：最低访问级别与工程 id 来源字段。</summary>
@@ -550,7 +602,16 @@ public static class ProtocolConstants
             [59] = ("owner", "id"),
             [60] = ("owner", "id"),
             [61] = ("owner", "id"),
-            [63] = ("owner", "id")
+            [63] = ("owner", "id"),
+            [64] = ("read", "id"),
+            [65] = ("read", "id"),
+            [66] = ("read", "id"),
+            [67] = ("write", "id"),
+            [68] = ("read", "id"),
+            [69] = ("read", "id"),
+            [70] = ("read", "id"),
+            [71] = ("read", "id"),
+            [72] = ("read", "id")
         };
 
     /// <summary>授予上限分类（由 ops.yaml opMeta.grant 生成）。</summary>
@@ -618,7 +679,16 @@ public static class ProtocolConstants
         [60] = "none",
         [61] = "none",
         [62] = "none",
-        [63] = "none"
+        [63] = "none",
+        [64] = "none",
+        [65] = "none",
+        [66] = "none",
+        [67] = "none",
+        [68] = "none",
+        [69] = "none",
+        [70] = "none",
+        [71] = "none",
+        [72] = "none"
     };
 
     /// <summary>结果形态（collection / single / stream / scalar），用于第 4 类集合可见性规则。</summary>
@@ -686,6 +756,15 @@ public static class ProtocolConstants
         [60] = "collection",
         [61] = "collection",
         [62] = "collection",
-        [63] = "collection"
+        [63] = "collection",
+        [64] = "single",
+        [65] = "collection",
+        [66] = "single",
+        [67] = "single",
+        [68] = "collection",
+        [69] = "single",
+        [70] = "collection",
+        [71] = "collection",
+        [72] = "collection"
     };
 }
