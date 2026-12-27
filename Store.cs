@@ -136,7 +136,6 @@ public sealed partial class Store : IDisposable
         {
             var kind = RowString(entityRow, "kind");
             if (!KindToCollection.TryGetValue(kind, out var collection)) continue;
-            if (metadata && kind is "currency" or "chartTemplate" or "chart") continue;
             var parsed = JsonValues.Parse(RowString(entityRow, "data_json"));
             if (metadata && parsed is Dictionary<string, object?> entityMap)
             {
@@ -147,6 +146,12 @@ public sealed partial class Store : IDisposable
                 }
                 else if (kind == "worldEntry")
                 {
+                    entityMap["body"] = new Dictionary<string, object?> { ["type"] = "doc", ["content"] = new List<object?>() };
+                    entityMap["bodyText"] = string.Empty;
+                }
+                else if (kind == "currency")
+                {
+                    // 货币只裁正文，不裁实体本身：workNode 会引用它，缺了会让前端数据检查误判并自动修复删节点
                     entityMap["body"] = new Dictionary<string, object?> { ["type"] = "doc", ["content"] = new List<object?>() };
                     entityMap["bodyText"] = string.Empty;
                 }
