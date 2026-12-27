@@ -635,26 +635,18 @@ public static class SchemaMigrator
                 if (!tablesBefore.Contains(table)) tablesCreated.Add(table);
             }
 
+            // Ddl 内包含依赖新列的 CREATE INDEX（如 idx_entities_tree 的 work_id）：
+            // 旧库必须先补齐已存在表的缺失列，再执行建表/建索引脚本，否则会报 no such column。
+            var columnsAdded = new List<string>();
+            AddMissingColumns(connection, transaction,
+                DatabaseSchema.TableColumns.Keys.Where(tablesBefore.Contains), columnsAdded);
+
             Exec(connection, transaction, DatabaseSchema.Ddl);
 
+            // 新建表由 Ddl 保证列齐全；这里再兜底一次半迁移库（幂等）。
             var tablesNow = GetTables(connection, transaction);
-            var columnsAdded = new List<string>();
-            foreach (var (table, columnSpec) in DatabaseSchema.TableColumns.SelectMany(pair =>
-                         pair.Value.Select(spec => (pair.Key, spec))))
-            {
-                if (!tablesNow.Contains(table)) continue;
-                var columns = GetColumns(connection, transaction, table);
-                if (columns.Contains(columnSpec.Name)) continue;
-                var definition = columnSpec.AddDefinition;
-                if (string.IsNullOrWhiteSpace(definition))
-                {
-                    throw new MigrationException(MigrationExitCodes.Failed,
-                        $"无法自动补齐字段 {table}.{columnSpec.Name}：缺少可用的列定义");
-                }
-                Exec(connection, transaction,
-                    $"ALTER TABLE {Quote(table)} ADD COLUMN {Quote(columnSpec.Name)} {definition};");
-                columnsAdded.Add($"{table}.{columnSpec.Name}");
-            }
+            AddMissingColumns(connection, transaction,
+                DatabaseSchema.TableColumns.Keys.Where(tablesNow.Contains), columnsAdded);
 
             var indexesBefore = GetIndexes(connection, transaction);
             var indexesCreated = new List<string>();
@@ -1175,6 +1167,29 @@ public static class SchemaMigrator
             if (row.GetValueOrDefault("name") is string name) set.Add(name);
         }
         return set;
+    }
+
+    /// <summary>为已存在的表补齐 <see cref="DatabaseSchema.TableColumns"/> 中缺失的列。</summary>
+    private static void AddMissingColumns(SqliteConnection connection, SqliteTransaction? transaction,
+        IEnumerable<string> tables, List<string> columnsAdded)
+    {
+        foreach (var table in tables.Distinct(StringComparer.Ordinal))
+        {
+            var columns = GetColumns(connection, transaction, table);
+            foreach (var columnSpec in DatabaseSchema.TableColumns[table])
+            {
+                if (columns.Contains(columnSpec.Name)) continue;
+                if (string.IsNullOrWhiteSpace(columnSpec.AddDefinition))
+                {
+                    throw new MigrationException(MigrationExitCodes.Failed,
+                        $"无法自动补齐字段 {table}.{columnSpec.Name}：缺少可用的列定义");
+                }
+                Exec(connection, transaction,
+                    $"ALTER TABLE {Quote(table)} ADD COLUMN {Quote(columnSpec.Name)} {columnSpec.AddDefinition};");
+                columns.Add(columnSpec.Name);
+                columnsAdded.Add($"{table}.{columnSpec.Name}");
+            }
+        }
     }
 
     private static HashSet<string> GetColumns(SqliteConnection connection, SqliteTransaction? transaction,
