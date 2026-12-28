@@ -58,7 +58,7 @@ internal sealed class AuditLog
         catch (Exception error)
         {
             // 迁移失败保留旧表，下次启动重试；输出告警便于排查（不再静默吞错）。
-            Console.Error.WriteLine($"[audit] 旧审计日志迁移失败：{error.Message}");
+            ServerLog.Error("audit", $"旧审计日志迁移失败：{error.Message}");
         }
     }
 
@@ -80,7 +80,7 @@ internal sealed class AuditLog
         }
         catch (Exception error)
         {
-            Console.Error.WriteLine($"[audit] 审计写入失败（{action}）：{error.Message}");
+            ServerLog.Error("audit", $"审计写入失败（{action}）：{error.Message}");
             return false;
         }
     }

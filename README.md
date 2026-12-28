@@ -159,8 +159,10 @@ OCEditor 是本地优先的 OC（原创角色）与世界观创作工作台，�
 | `backup-interval-hours` | `24` | 自动备份间隔小时数（正数） |
 | `backup-retain` | `7` | 自动备份保留数量（正整数） |
 | `audit-retain-days` | `180` | 审计日志保留天数；`0` 表示不自动清理 |
+| `log-level` | `info` | 运行日志最低级别：`debug` / `info` / `warn` / `error`；`debug` 输出帧、握手、请求等细节 |
+| `log-retain-days` | `14` | 运行日志文件保留天数；`0` 表示不自动清理 |
 | `console` | `auto` | 本机交互式管理控制台：`auto` / `on` / `off` |
-| `debug` | `false` | 输出帧、握手及机器可读的 `OCEDITOR_READY` 诊断信息 |
+| `debug` | `false` | 保留原有用途：机器可读的 `OCEDITOR_READY` / `OCEDITOR_ADMIN` 行；不再控制运行日志级别 |
 
 > 破坏性变更：旧版本的 `--host`、`--port`、`--data-dir`、`--tls-cert`、`--console`、`--serve-webui`、`--debug` 等配置参数已全部移除，传入会报参数错误；请迁移到 `config.yml`。`oceditor-migrate` 的 `--data-dir` 等参数保持不变。
 
@@ -176,6 +178,17 @@ OCEditor 是本地优先的 OC（原创角色）与世界观创作工作台，�
 | `--admin-user <name> --admin-password <pwd>` | 创建或重置管理员后继续启动；密码至少 8 位 |
 | `--admin-only` | 配合管理员账号参数使用，只写入账号后退出 |
 | `--help` / `-h` | 显示完整帮助 |
+
+### 运行日志
+
+服务端把关键事件（用户做了什么、系统在做什么、哪里出错）统一写入 Minecraft 风格的运行日志：终端每次输出一行 `[HH:mm:ss] [source/LEVEL] message`，同时按天追加到 `<data-dir>/logs/server-YYYY-MM-DD.log`（UTF-8 无 BOM，默认保留 14 天，由 `log-retain-days` 控制；`0` 关闭清理）。
+
+- 级别：`debug < info < warn < error`，默认最低级别 `info`（由 `config.yml` 的 `log-level` 决定，修改需重启）；`debug` 下额外输出帧信封、握手细节与读操作耗时。
+- 临时调整：本机控制台 `log-level [debug|info|warn|error]` 只对当前进程生效、不写回配置文件；`logs [--level <l>] [--source <s>] [--limit <n>] [--text <kw>]` 可查看内存环形缓冲（最近 5000 条）中的日志。
+- 远程查看：客户端/WebUI 的「日志」页通过只读 op `admin.logs.list`（需要 `server.logs.read` 权限，`server_admin` 默认拥有）增量拉取；旧服务端不认识该 op 时会返回 `unknown_op` 并弹出「版本不匹配」提示。
+- 与审计的区别：`audit.db` 回答「谁对什么做了什么、是否被允许」，运行日志回答「系统正在干什么、哪里出错」；两者不合并、不互替。
+- 脱敏承诺：任何进入缓冲、终端与文件的文本先统一打码（`ocb_/ocp_/oci_` 密钥、密码、会话令牌、邀请码形态），绝不记录请求载荷字节、密码、令牌、邀请码明文与引导码。
+- 内置的 ASP.NET Core / Kestrel 框架日志以 `aspnet` 来源转发进同一时间线；Windows 服务模式下 Error 及以上同时写入系统事件日志。
 
 ### 使用 TLS
 

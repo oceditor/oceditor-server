@@ -34,7 +34,8 @@ internal static class BuiltinAccess
         ("operations", "server.backups.write", "创建/删除备份"),
         ("operations", "server.backups.restore", "还原备份"),
         ("operations", "server.maintenance.run", "维护报告与修复"),
-        ("operations", "server.audit.read", "查看审计日志")
+        ("operations", "server.audit.read", "查看审计日志"),
+        ("operations", "server.logs.read", "查看运行日志")
     };
 
     public static readonly (string Key, string Name, string Description, string[] Permissions)[] BuiltinRoles =

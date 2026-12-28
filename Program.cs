@@ -48,6 +48,10 @@ public sealed class ServerConfig
     public string ConsoleMode { get; private init; } = "auto";
     /// <summary>审计日志保留天数；0 表示不自动清理。</summary>
     public int AuditRetainDays { get; private init; } = 180;
+    /// <summary>运行日志最低输出级别（debug | info | warn | error），默认 info。</summary>
+    public ServerLogLevel LogLevel { get; private init; } = ServerLogLevel.Info;
+    /// <summary>运行日志文件保留天数；0 表示不自动清理。</summary>
+    public int LogRetainDays { get; private init; } = 14;
     /// <summary>额外允许的 Host 头主机名（逗号分隔，防 DNS rebinding）。</summary>
     public string[] AllowedHosts { get; private init; } = Array.Empty<string>();
     /// <summary>额外允许的浏览器 Origin（逗号分隔，如 https://user.github.io）。</summary>
@@ -63,7 +67,7 @@ public sealed class ServerConfig
         "host", "port", "data-dir", "allow-insecure", "allowed-hosts", "allowed-origins",
         "tls-cert", "tls-key", "tls-cert-password", "serve-webui",
         "backup-enabled", "backup-dir", "backup-interval-hours", "backup-retain",
-        "audit-retain-days", "console", "debug"
+        "audit-retain-days", "log-level", "log-retain-days", "console", "debug"
     };
 
     private static string ResolveFromExeDir(string path)
@@ -95,8 +99,10 @@ public sealed class ServerConfig
           backup-interval-hours: 24        定时备份间隔小时（正数）
           backup-retain: 7                 自动备份保留份数（正整数）
           audit-retain-days: 180           审计日志保留天数（0 表示不自动清理）
+          log-level: info                  运行日志最低级别：debug | info | warn | error
+          log-retain-days: 14              运行日志文件保留天数（0 表示不自动清理）
           console: auto                    本机交互式管理控制台：auto | on | off
-          debug: false                     叠加更细的诊断输出（帧日志、握手细节、机器可读的 OCEDITOR_READY JSON）
+          debug: false                     保留原有用途（机器可读的 READY/ADMIN 行等）；不再控制运行日志级别
 
         一次性动作参数（仍然通过命令行传入）：
           --tls-generate <dir>             生成自签证书与私钥后退出（安装程序使用）
@@ -243,6 +249,13 @@ public sealed class ServerConfig
         var backupIntervalHours = file.GetDouble("backup-interval-hours", 24d);
         var backupRetain = file.GetInt("backup-retain", 7);
         var auditRetainDays = file.GetInt("audit-retain-days", 180);
+        var logLevelText = file.GetString("log-level", "info").Trim();
+        if (!ServerLog.TryParseLevel(logLevelText, out var logLevel))
+        {
+            throw new ArgumentException("配置项 \"log-level\" 只能是 debug、info、warn 或 error");
+        }
+        var logRetainDays = file.GetInt("log-retain-days", 14);
+        if (logRetainDays < 0) throw new ArgumentException("配置项 \"log-retain-days\" 不能为负数");
         var consoleMode = file.GetString("console", "auto").Trim().ToLowerInvariant();
         var debug = file.GetBool("debug", false);
 
@@ -317,19 +330,20 @@ public sealed class ServerConfig
         }
         if (!loopback && tlsCert is not null)
         {
-            Console.Error.WriteLine(
-                "[net] 已启用 TLS：对外请使用 wss://，并确认客户端信任该证书（自签证书需在客户端手动信任）。");
+            ServerLog.Info("net", "已启用 TLS：对外请使用 wss://，并确认客户端信任该证书（自签证书需在客户端手动信任）。");
         }
         else if (!loopback && allowInsecure)
         {
-            Console.Error.WriteLine(
-                "[net] 警告：已在 config.yml 中启用 allow-insecure 放行非回环明文监听。口令派生证明、会话令牌与工程内容都可能被旁听，" +
+            ServerLog.Warn(
+                "net",
+                "警告：已在 config.yml 中启用 allow-insecure 放行非回环明文监听。口令派生证明、会话令牌与工程内容都可能被旁听，" +
                 "仅限受信内网临时使用。推荐做法：在 config.yml 中配置 tls-cert/tls-key 启用 TLS，或用 nginx / Caddy 终止 TLS 后反代到 127.0.0.1。");
         }
         else if (!loopback)
         {
-            Console.Error.WriteLine(
-                "[net] 警告：非回环监听依赖前置反向代理终止 TLS（对外只暴露 wss://）。" +
+            ServerLog.Warn(
+                "net",
+                "警告：非回环监听依赖前置反向代理终止 TLS（对外只暴露 wss://）。" +
                 "请确认代理已透传 Upgrade 与 Sec-WebSocket-Protocol 头；或用 frp 把端口转发到本机回环。");
         }
         if (!string.IsNullOrEmpty(adminUser) != !string.IsNullOrEmpty(adminPassword))
@@ -375,6 +389,8 @@ public sealed class ServerConfig
             TlsGenerateDays = tlsGenerateDays,
             ConsoleMode = consoleMode,
             AuditRetainDays = auditRetainDays,
+            LogLevel = logLevel,
+            LogRetainDays = logRetainDays,
             AllowedHosts = allowedHosts,
             AllowedOrigins = allowedOrigins
         };
@@ -410,6 +426,7 @@ internal static class Program
             Console.WriteLine(ServerConfig.Usage);
             return 0;
         }
+        ServerLog.Configure(config.LogLevel, config.DataDir, config.LogRetainDays);
         try
         {
             OperationGuard.ValidateStartup();
@@ -448,15 +465,15 @@ internal static class Program
         }
 
         // 打开数据库之前自动执行升级迁移：已是目标结构则零开销跳过；失败时拒绝启动，绝不半开库。
-        var migration = SchemaMigrator.Run(config.DataDir, MigrationOptions.ForServerStartup(Console.WriteLine));
+        var migration = SchemaMigrator.Run(config.DataDir, MigrationOptions.ForServerStartup(line => ServerLog.Info("server", line)));
         if (!migration.Ok)
         {
-            Console.Error.WriteLine($"[migrate] 数据目录升级失败：{migration.Message}");
+            ServerLog.Error("server", $"[migrate] 数据目录升级失败：{migration.Message}");
             if (migration.BackupDir is not null)
             {
-                Console.Error.WriteLine($"[migrate] 迁移前备份：{migration.BackupDir}");
+                ServerLog.Error("server", $"[migrate] 迁移前备份：{migration.BackupDir}");
             }
-            Console.Error.WriteLine("[migrate] 服务端已拒绝启动；可用 oceditor-migrate --data-dir <目录> --dry-run 查看详情，修复后重试。");
+            ServerLog.Error("server", "[migrate] 服务端已拒绝启动；可用 oceditor-migrate --data-dir <目录> --dry-run 查看详情，修复后重试。");
             return migration.ExitCode;
         }
 
@@ -486,15 +503,15 @@ internal static class Program
         BootstrapAccounts(config, accounts, audit);
         // 启动期一次性数据收口：旧设备合并、旧工程归属迁移、审计日志按保留期清理
         var dedupedDevices = accounts.DedupDevices();
-        if (dedupedDevices > 0) Console.WriteLine($"[acl] 已合并 {dedupedDevices} 条历史重复设备");
+        if (dedupedDevices > 0) ServerLog.Info("auth", $"已合并 {dedupedDevices} 条历史重复设备");
         if (projectAccess.MigrateLegacyOwners())
         {
-            Console.WriteLine("[acl] 已完成旧工程所有权迁移（无成员行的工程归给最早的服务器管理员）");
+            ServerLog.Info("auth", "已完成旧工程所有权迁移（无成员行的工程归给最早的服务器管理员）");
         }
         audit.Cleanup(config.AuditRetainDays);
         if (config.AdminOnly)
         {
-            Console.WriteLine("[auth] 管理员账号已就绪，退出。");
+            ServerLog.Info("auth", "管理员账号已就绪，退出。");
             return 0;
         }
         using var backups = new BackupManager(
@@ -510,13 +527,14 @@ internal static class Program
         // 普通控制台启动时该调用无副作用。
         builder.Host.UseWindowsService(options => options.ServiceName = "oceditor");
         builder.Logging.ClearProviders();
-        builder.Logging.AddSimpleConsole(options => options.SingleLine = true);
+        builder.Logging.AddProvider(ServerLogProvider.Create());
         if (OperatingSystem.IsWindows() && WindowsServiceHelpers.IsWindowsService())
         {
-            // 服务模式下没有控制台，日志改写入 Windows 事件日志（来源 oceditor-server）
+            // 服务模式下没有控制台：仅 Error 及以上同时写入 Windows 事件日志（来源 oceditor-server）
             builder.Logging.AddEventLog();
+            builder.Logging.AddFilter<Microsoft.Extensions.Logging.EventLog.EventLogLoggerProvider>(null, LogLevel.Error);
         }
-        builder.Logging.SetMinimumLevel(LogLevel.Warning);
+        builder.Logging.SetMinimumLevel(LogLevel.Information);
         builder.WebHost.ConfigureKestrel(options =>
         {
             var address = config.Host is "localhost" ? IPAddress.Loopback : IPAddress.Parse(config.Host);
@@ -560,7 +578,7 @@ internal static class Program
                 ["tls"] = tlsCertificate is not null,
                 ["auth"] = accounts.UserCount() > 0 ? "accounts" : "bootstrap"
             };
-            Console.WriteLine($"OCEDITOR_READY {JsonSerializer.Serialize(ready)}");
+            Console.Out.WriteLine($"OCEDITOR_READY {JsonSerializer.Serialize(ready)}");
             Console.Out.Flush();
         }
 
@@ -616,7 +634,7 @@ internal static class Program
             if (existing is null)
             {
                 accounts.CreateUser(name, config.AdminPassword, role: "server_admin", displayName: config.AdminUser);
-                Console.WriteLine($"[auth] 已创建管理员账号 {name}（bootstrap 已永久关闭）");
+                ServerLog.Info("auth", $"已创建管理员账号 {name}（bootstrap 已永久关闭）");
                 audit.Write(null, "op.audit", target: "admin.users.create", result: "ok",
                     details: new Dictionary<string, object?> { ["op"] = "admin.users.create", ["phase"] = "admit", ["actorKind"] = "console", ["checks"] = "startup_cli" },
                     actorName: "本机控制台");
@@ -657,7 +675,7 @@ internal static class Program
         {
             Console.Error.WriteLine($"[auth] 无法写入引导码文件：{error.Message}");
         }
-        Console.WriteLine($"[auth] 存在未认领实例；引导码已写入仅当前用户可读的 {codeFile}（不在日志中打印）。");
+        ServerLog.Info("auth", $"存在未认领实例；引导码已写入仅当前用户可读的 {codeFile}（不在日志中打印）。");
         Console.Out.Flush();
     }
 
@@ -773,28 +791,28 @@ internal static class Program
         var tls = config.TlsCertPath is not null;
         var scheme = tls ? "https" : "http";
         var wsScheme = tls ? "wss" : "ws";
-        Console.WriteLine();
-        Console.WriteLine($"oceditor-server {ServerConfig.Version} 已启动");
-        Console.WriteLine($"  监听地址：{scheme}://{host}:{boundPort}");
-        Console.WriteLine($"  WebSocket：{wsScheme}://{host}:{boundPort}{ProtocolConstants.WsPathV2}（子协议 {ProtocolConstants.WsSubprotocolV2}）");
-        Console.WriteLine($"  配置文件：{config.ConfigPath}");
-        Console.WriteLine($"  数据目录：{config.DataDir}");
+        ServerLog.Info("server", $"oceditor-server {ServerConfig.Version} 已启动");
+        ServerLog.Info("server", $"  监听地址：{scheme}://{host}:{boundPort}");
+        ServerLog.Info("server", $"  WebSocket：{wsScheme}://{host}:{boundPort}{ProtocolConstants.WsPathV2}（子协议 {ProtocolConstants.WsSubprotocolV2}）");
+        ServerLog.Info("server", $"  配置文件：{config.ConfigPath}");
+        ServerLog.Info("server", $"  数据目录：{config.DataDir}");
         if (tls)
         {
-            Console.WriteLine($"  TLS：已启用（{Path.GetFileName(config.TlsCertPath!)}）");
+            ServerLog.Info("server", $"  TLS：已启用（{Path.GetFileName(config.TlsCertPath!)}）");
         }
-        Console.WriteLine($"  鉴权模式：{(accounts.UserCount() > 0 ? "已有账号（密码 / API 密钥 / 邀请码），所有连接都需登录" : "空库（可用回环 + 一次性引导码或本机控制台创建账号）")}");
-        Console.WriteLine(config.BackupEnabled
+        ServerLog.Info("server", $"  鉴权模式：{(accounts.UserCount() > 0 ? "已有账号（密码 / API 密钥 / 邀请码），所有连接都需登录" : "空库（可用回环 + 一次性引导码或本机控制台创建账号）")}");
+        ServerLog.Info("server", config.BackupEnabled
             ? $"  定时备份：每 {config.BackupIntervalHours:0.##} 小时，保留 {config.BackupRetain} 份 → {backupDir}"
             : "  定时备份：已关闭");
         if (config.AllowInsecure)
         {
-            Console.WriteLine("  明文监听：已开启 allow-insecure（仅限受信内网）");
+            ServerLog.Warn("server", "  明文监听：已开启 allow-insecure（仅限受信内网）");
         }
-        Console.WriteLine(config.Debug
-            ? "  诊断：debug 已开启（帧日志 / 握手细节）"
-            : "  提示：在 config.yml 中设置 debug: true 可查看帧日志、握手细节与机器可读的 READY 行");
-        Console.WriteLine();
+        ServerLog.Info("server", $"  日志级别：{ServerLog.LevelName(config.LogLevel)}（可在控制台用 log-level 临时调整；debug 输出帧/握手/请求细节）");
+        ServerLog.Info("server", $"  日志目录：{ServerLog.LogDirectory ?? "（不可用）"}（保留 {config.LogRetainDays} 天）");
+        ServerLog.Info("server", config.Debug
+            ? "  诊断：debug 已开启（机器可读 READY/ADMIN 行）"
+            : "  提示：debug: true 控制机器可读的 READY/ADMIN 行；运行日志级别由 log-level 决定");
         Console.Out.Flush();
     }
 
@@ -827,8 +845,10 @@ internal sealed class RpcEndpoint
         AuthThrottle throttle)
     {
         var loopbackPeer = IsLoopbackPeer(context.Connection.RemoteIpAddress);
+        var peerAddress = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
         if (!IsAllowedHost(config, loopbackPeer, context.Request.Host.Host))
         {
+            ServerLog.Warn("net", $"拒绝连接 peer={peerAddress} 原因=host_rejected host={context.Request.Host.Host}");
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             context.Response.Headers["X-OCEditor-Error"] = "host_rejected";
             await context.Response.WriteAsync("Host 不在允许列表内");
@@ -836,6 +856,7 @@ internal sealed class RpcEndpoint
         }
         if (!IsAllowedOrigin(context.Request.Headers.Origin.ToString(), context.Request.Host.Host, config))
         {
+            ServerLog.Warn("net", $"拒绝连接 peer={peerAddress} 原因=origin_rejected origin={context.Request.Headers.Origin}");
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             context.Response.Headers["X-OCEditor-Error"] = "origin_rejected";
             await context.Response.WriteAsync("Origin 不在允许列表内");
@@ -843,11 +864,13 @@ internal sealed class RpcEndpoint
         }
         if (!context.WebSockets.IsWebSocketRequest)
         {
+            ServerLog.Warn("net", $"拒绝连接 peer={peerAddress} 原因=非 WebSocket 请求");
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
             return;
         }
         if (!context.WebSockets.WebSocketRequestedProtocols.Contains(ProtocolConstants.WsSubprotocolV2))
         {
+            ServerLog.Warn("net", $"拒绝连接 peer={peerAddress} 原因=subprotocol_missing");
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
             // 浏览器拿不到响应体，这里额外给出可抓包的标记，便于反代/日志定位
             context.Response.Headers["X-OCEditor-Error"] = "subprotocol_missing";
@@ -855,8 +878,10 @@ internal sealed class RpcEndpoint
             return;
         }
         using var socket = await context.WebSockets.AcceptWebSocketAsync(ProtocolConstants.WsSubprotocolV2);
-        var peer = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-        if (config.Debug) Console.Error.WriteLine($"[debug] 新连接 {peer}（子协议 {ProtocolConstants.WsSubprotocolV2}）");
+        var peer = peerAddress;
+        var connectedAt = DateTimeOffset.UtcNow;
+        ServerLog.Info("net", $"WebSocket 接入 peer={peer} tls={(context.Request.IsHttps ? "是" : "否")}");
+        if (config.Debug) ServerLog.Debug("net", $"新连接 {peer}（子协议 {ProtocolConstants.WsSubprotocolV2}）");
         var session = new Session(
             socket,
             store,
@@ -875,7 +900,9 @@ internal sealed class RpcEndpoint
             peer,
             context.Request.IsHttps);
         await session.RunAsync(context.RequestAborted);
-        if (config.Debug) Console.Error.WriteLine($"[debug] 连接结束 {peer}");
+        var durationMs = (long)(DateTimeOffset.UtcNow - connectedAt).TotalMilliseconds;
+        ServerLog.Info("net", $"连接结束 peer={peer} 持续={durationMs}ms");
+        if (config.Debug) ServerLog.Debug("net", $"连接结束 {peer}");
     }
 
     /// <summary>对端是否来自本机回环（只用于通道安全判定，不再决定 bootstrap 可用性）。</summary>
@@ -1074,8 +1101,9 @@ internal sealed class Session
                 var frame = FrameCodec.Decode(message, decodeLimits);
                 if (_config.Debug)
                 {
-                    Console.Error.WriteLine(
-                        $"[debug] ← 入站帧 type={frame.Type} op={frame.OpId} req={frame.ReqId} corr={frame.CorrId} bytes={message.Length}");
+                    ServerLog.Debug(
+                        "rpc",
+                        $"← 入站帧 type={frame.Type} op={frame.OpId} req={frame.ReqId} corr={frame.CorrId} bytes={message.Length} conn={_connectionId} peer={_peer}");
                 }
                 if (!await HandleFrameAsync(frame, timeout.Token)) return;
             }
@@ -1085,15 +1113,22 @@ internal sealed class Session
             var closeCode = error.Code == "unauthorized"
                 ? ProtocolConstants.CloseCodes.Unauthorized
                 : ProtocolConstants.CloseCodes.ProtocolError;
+            ServerLog.Warn("net", $"连接 {_connectionId} 协议异常关闭 peer={_peer} code={error.Code} closeCode={closeCode} message={error.Message}");
             await CloseAsync(closeCode, error.Message);
         }
-        catch (WebSocketException)
+        catch (WebSocketException error)
         {
             // 对端断开
+            ServerLog.Info("net", $"连接 {_connectionId} 对端断开 peer={_peer} reason={error.Message}");
         }
         catch (OperationCanceledException)
         {
             // 主动关闭
+            ServerLog.Debug("net", $"连接 {_connectionId} 被取消（主动关闭或空闲超时）peer={_peer}");
+        }
+        catch (Exception error)
+        {
+            ServerLog.Error("net", $"连接 {_connectionId} 异常终止 peer={_peer}：{error}");
         }
         finally
         {
@@ -1322,10 +1357,10 @@ internal sealed class Session
             ConnEpoch = _connEpoch,
             Payload = Cbor.EncodeStrings(ack)
         }, cancellationToken);
+        ServerLog.Info("auth", $"握手完成 connEpoch={_connEpoch} peer={_peer} loopback={_loopback} mode={AuthMode} methods={string.Join('/', methods)}");
         if (_config.Debug)
         {
-            Console.Error.WriteLine(
-                $"[debug] 握手完成 connEpoch={_connEpoch} loopback={_loopback} authenticated={_authenticated} mode={AuthMode} methods={string.Join('/', methods)}");
+            ServerLog.Debug("auth", $"握手细节 connEpoch={_connEpoch} authenticated={_authenticated} schemaHash={DataContractVersion}");
         }
     }
 
@@ -1665,6 +1700,7 @@ internal sealed class Session
                 ["role"] = session.Role,
                 ["deviceId"] = session.DeviceId
             });
+        ServerLog.Info("auth", $"用户 {session.UserName} 登录成功（角色 {session.Role}，来自 {_peer}）");
         var permissions = _roles.PermissionsForRole(session.Role);
         await SendResultAsync(reqId, new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -1734,6 +1770,7 @@ internal sealed class Session
 
     private async Task HandleRequestAsync(Frame frame, CancellationToken cancellationToken)
     {
+        var requestStarted = Environment.TickCount64;
         var request = JsonValues.Normalize(Cbor.Decode(frame.Payload)) as Dictionary<string, object?>
                       ?? new Dictionary<string, object?>(StringComparer.Ordinal);
         _lastResponseWasError = false;
@@ -1745,6 +1782,7 @@ internal sealed class Session
             var unknownActor = SafeActorForAudit(frame.OpId, request);
             var unknownDecision = _guard.Evaluate(unknownActor, frame.OpId, request);
             try { _guard.WriteAudit(unknownActor, frame.OpId, unknownDecision, "admit", "denied", "unknown_op", check: "op"); } catch { }
+            ServerLog.Warn("rpc", $"拒绝未知操作 op={frame.OpId} user={_session?.UserName ?? "匿名"} peer={_peer} code=unknown_op");
             await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.UnknownOp,
                 $"未实现的操作：{frame.OpId}", null, cancellationToken);
             return;
@@ -1918,16 +1956,19 @@ internal sealed class Session
                 var filtered = _guard.ApplyCollectionVisibility(actor, frame.OpId, rawResult, out var resultEmpty);
                 CompleteAudit(frame.OpId, actor, decision, resultEmpty: resultEmpty);
                 await SendResultAsync(frame.ReqId, filtered, cancellationToken, idempotent: isIdempotentOp);
+                ServerLog.Debug("rpc", $"读操作完成 op={ProtocolConstants.OpNames.GetValueOrDefault(frame.OpId, $"op#{frame.OpId}")} user={_session?.UserName ?? "匿名"} 耗时={Environment.TickCount64 - requestStarted}ms");
                 return;
             }
             catch (RpcException error)
             {
+                ServerLog.Warn("rpc", $"读操作被拒绝 op={ProtocolConstants.OpNames.GetValueOrDefault(frame.OpId, $"op#{frame.OpId}")} user={_session?.UserName ?? "匿名"} code={ProtocolConstants.ErrorNames.GetValueOrDefault(error.Code, error.Code.ToString())} message={error.Message}");
                 await SendErrorAsync(frame.ReqId, error.Code, error.Message, error.Details, cancellationToken, idempotent: isIdempotentOp);
                 CompleteAudit(frame.OpId, actor, decision);
                 return;
             }
-            catch
+            catch (Exception error)
             {
+                ServerLog.LogException("rpc", $"读操作异常 op={ProtocolConstants.OpNames.GetValueOrDefault(frame.OpId, $"op#{frame.OpId}")} user={_session?.UserName ?? "匿名"}", error);
                 CompleteAudit(frame.OpId, actor, decision, forcedError: "exception");
                 throw;
             }
@@ -2015,6 +2056,7 @@ internal sealed class Session
                 {
                     _idempotency.Release(_session.UserId, idemKey, claimToken);
                 }
+                ServerLog.LogException("rpc", $"写操作异常 op={ProtocolConstants.OpNames.GetValueOrDefault(frame.OpId, $"op#{frame.OpId}")} user={_session?.UserName ?? "本机"}", error);
                 await SendErrorAsync(frame.ReqId, ProtocolConstants.ErrorIds.InternalError,
                     $"操作失败：{error.Message}", null, cancellationToken, idempotent: isIdempotentOp);
                 return;
@@ -2062,6 +2104,7 @@ internal sealed class Session
         }
         if (writeFailure is not null)
         {
+            ServerLog.Warn("rpc", $"写操作被拒绝 op={ProtocolConstants.OpNames.GetValueOrDefault(frame.OpId, $"op#{frame.OpId}")} user={_session?.UserName ?? "本机"} code={ProtocolConstants.ErrorNames.GetValueOrDefault(writeFailure.Code, writeFailure.Code.ToString())} message={writeFailure.Message}");
             await SendErrorAsync(frame.ReqId, writeFailure.Code, writeFailure.Message, writeFailure.Details,
                 cancellationToken, idempotent: isIdempotentOp);
             CompleteAudit(frame.OpId, actor, writeDecision, idempotent: isIdempotentOp);
@@ -2099,6 +2142,8 @@ internal sealed class Session
 
         var finalResult = _guard.ApplyCollectionVisibility(actor, frame.OpId, writeResult, out var writeEmpty);
         CompleteAudit(frame.OpId, actor, writeDecision, resultEmpty: writeEmpty, idempotent: isIdempotentOp);
+        var writeOpName = ProtocolConstants.OpNames.GetValueOrDefault(frame.OpId, $"op#{frame.OpId}");
+        ServerLog.Info("rpc", $"用户 {_session?.UserName ?? "本机"} 执行 {writeOpName} 成功（op={frame.OpId}，耗时={Environment.TickCount64 - requestStarted}ms，目标={request.GetValueOrDefault("id") ?? "-"}）");
         await SendResultAsync(frame.ReqId, finalResult, cancellationToken, idempotent: isIdempotentOp);
     }
 
@@ -2195,7 +2240,7 @@ internal sealed class Session
         }
         catch (Exception error)
         {
-            Console.Error.WriteLine($"[audit] 写操作准入审计失败，已拒绝执行：{error.Message}");
+            ServerLog.Error("audit", $"写操作准入审计失败，已拒绝执行：{error.Message}");
             return false;
         }
     }
@@ -2212,6 +2257,7 @@ internal sealed class Session
         {
             // 审计不可用时仍拒绝该操作
         }
+        ServerLog.Warn("rpc", $"权限拒绝 op={ProtocolConstants.OpNames.GetValueOrDefault(frame.OpId, $"op#{frame.OpId}")} user={_session?.UserName ?? "匿名"} check={decision.Check} code={ProtocolConstants.ErrorNames.GetValueOrDefault(decision.ErrorCode, "forbidden")}");
         await SendErrorAsync(frame.ReqId, decision.ErrorCode, decision.Message, decision.Details, cancellationToken);
     }
 
@@ -2233,7 +2279,7 @@ internal sealed class Session
         }
         catch (Exception error)
         {
-            Console.Error.WriteLine($"[audit] 操作结果审计写入失败：{error.Message}");
+            ServerLog.Error("audit", $"操作结果审计写入失败：{error.Message}");
         }
     }
 
@@ -2982,6 +3028,15 @@ internal sealed class Session
                 return repaired;
             }
 
+            case ProtocolConstants.OpIds.AdminLogsList:
+                return ServerLog.Query(
+                    AdminService.OptionalInt(payload, "limit"),
+                    AdminService.OptionalString(payload, "level"),
+                    AdminService.OptionalString(payload, "source"),
+                    AdminService.OptionalString(payload, "text"),
+                    OptionalLong(payload, "afterSeq"),
+                    OptionalLong(payload, "beforeSeq"));
+
             case ProtocolConstants.OpIds.AdminStatus:
                 return _admin.Status();
 
@@ -3239,6 +3294,19 @@ internal sealed class Session
         return number;
     }
 
+    private static long? OptionalLong(Dictionary<string, object?> payload, string field)
+    {
+        if (!payload.TryGetValue(field, out var raw) || raw is null) return null;
+        return raw switch
+        {
+            long value => value,
+            int value => value,
+            double value when value == Math.Floor(value) => (long)value,
+            string text when long.TryParse(text, out var parsed) => parsed,
+            _ => null
+        };
+    }
+
     private Task SendResultAsync(uint reqId, object? payload, CancellationToken cancellationToken, bool idempotent = false)
     {
         _lastResponseWasError = false;
@@ -3299,8 +3367,9 @@ internal sealed class Session
     {
         if (_config.Debug)
         {
-            Console.Error.WriteLine(
-                $"[debug] → 出站帧 type={frame.Type} op={frame.OpId} req={frame.ReqId} corr={frame.CorrId} bytes={frame.Payload.Length}");
+            ServerLog.Debug(
+                "rpc",
+                $"→ 出站帧 type={frame.Type} op={frame.OpId} req={frame.ReqId} corr={frame.CorrId} bytes={frame.Payload.Length} conn={_connectionId} peer={_peer}");
         }
         return _socket.SendAsync(FrameCodec.Encode(frame), WebSocketMessageType.Binary, true, cancellationToken);
     }

@@ -72,6 +72,9 @@ internal static class ServerConsole
                                                      转移所有权（缺省给最早的管理员）
           audit list [--limit <n>] [--project <id|name>] [--user <name>] [--action <prefix>] [--result ok|denied|failed]
                                                      查看审计日志（主机终端直连，不受 RPC 权限限制）
+          logs [--level <l>] [--source <s>] [--limit <n>] [--text <kw>]
+                                                     查看最近的服务端运行日志（内存环形缓冲）
+          log-level [debug|info|warn|error]          查看或临时调整本进程的运行日志级别（不写回 config.yml）
           help [command]                             帮助；help <command> 查看子命令用法
           exit / quit                                优雅退出服务
         """;
@@ -81,7 +84,7 @@ internal static class ServerConsole
         var interactive = !Console.IsInputRedirected;
         if (interactive)
         {
-            Console.WriteLine("[console] 本机管理控制台已就绪，输入 help 查看指令（exit 退出服务）。");
+            ServerLog.Info("console", "本机管理控制台已就绪，输入 help 查看指令（exit 退出服务）。");
             Console.Write("oceditor> ");
         }
         while (true)
@@ -129,7 +132,7 @@ internal static class ServerConsole
                     break;
                 case "exit":
                 case "quit":
-                    Console.WriteLine("[console] 正在优雅退出服务…");
+                    ServerLog.Info("console", "正在优雅退出服务…");
                     lifetime.StopApplication();
                     shouldExit = true;
                     break;
@@ -165,6 +168,12 @@ internal static class ServerConsole
                     break;
                 case "audit":
                     HandleAudit(sub, tokens, admin);
+                    break;
+                case "logs":
+                    HandleLogs(tokens);
+                    break;
+                case "log-level":
+                    HandleLogLevel(tokens);
                     break;
                 default:
                     Console.Error.WriteLine("未知命令，输入 help 查看全部指令");
@@ -209,8 +218,51 @@ internal static class ServerConsole
             {
                 // 控制台审计失败不应影响终端使用
             }
+            ServerLog.Info("console", $"控制台命令 {opName} 执行结果={result}{(errorCode is null ? string.Empty : $"（{errorCode}）")}");
         }
         return shouldExit;
+    }
+
+    private static void HandleLogs(List<string> tokens)
+    {
+        var args = Parse(tokens, 2, new[] { "--level", "--source", "--limit", "--text" }, Array.Empty<string>());
+        int? limit = null;
+        if (args.Value("--limit") is string rawLimit)
+        {
+            if (!int.TryParse(rawLimit, out var parsed))
+            {
+                throw new ConsoleCommandException("--limit 必须是整数");
+            }
+            limit = parsed;
+        }
+        var result = ServerLog.Query(limit, args.Value("--level"), args.Value("--source"), args.Value("--text"), null, null);
+        var logs = (result["logs"] as System.Collections.IEnumerable)
+            ?.Cast<Dictionary<string, object?>>()
+            .ToList() ?? new List<Dictionary<string, object?>>();
+        PrintTable(
+            new[] { "时间", "级别", "来源", "内容" },
+            logs.Select(item => new[]
+            {
+                item.GetValueOrDefault("at") as string ?? string.Empty,
+                item.GetValueOrDefault("level") as string ?? string.Empty,
+                item.GetValueOrDefault("source") as string ?? string.Empty,
+                (item.GetValueOrDefault("message") as string ?? string.Empty).Replace('\n', ' ')
+            }));
+    }
+
+    private static void HandleLogLevel(List<string> tokens)
+    {
+        if (tokens.Count < 2)
+        {
+            Console.WriteLine($"当前运行日志级别：{ServerLog.LevelName(ServerLog.MinLevel)}");
+            return;
+        }
+        if (!ServerLog.TryParseLevel(tokens[1], out var level))
+        {
+            throw new ConsoleCommandException("日志级别只能是 debug、info、warn 或 error");
+        }
+        ServerLog.SetMinLevel(level);
+        Console.WriteLine($"运行日志级别已调整为 {ServerLog.LevelName(level)}（仅本进程生效，不写回 config.yml）");
     }
 
     // ------------------------------------------------------------- 命令实现

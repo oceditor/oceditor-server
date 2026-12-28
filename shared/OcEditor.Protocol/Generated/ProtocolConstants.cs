@@ -161,6 +161,7 @@ public static class ProtocolConstants
         public const uint ContentBacklinks = 70;
         public const uint ContentChartTemplates = 71;
         public const uint ContentCharts = 72;
+        public const uint AdminLogsList = 73;
     }
 
     public static class ErrorIds
@@ -271,7 +272,8 @@ public static class ProtocolConstants
         [69] = "content.locate",
         [70] = "content.backlinks",
         [71] = "content.chartTemplates",
-        [72] = "content.charts"
+        [72] = "content.charts",
+        [73] = "admin.logs.list"
     };
 
     public static readonly IReadOnlyDictionary<ushort, string> ErrorNames = new Dictionary<ushort, string>
@@ -377,7 +379,8 @@ public static class ProtocolConstants
         69,
         70,
         71,
-        72
+        72,
+        73
     };
 
     public static readonly IReadOnlySet<uint> IdempotentOps = new HashSet<uint>
@@ -412,7 +415,8 @@ public static class ProtocolConstants
         69,
         70,
         71,
-        72
+        72,
+        73
     };
 
     /// <summary>server.* 权限映射（由 ops.yaml opMeta 生成，禁止默认放行）。</summary>
@@ -489,7 +493,8 @@ public static class ProtocolConstants
         [69] = "project.read",
         [70] = "project.read",
         [71] = "project.read",
-        [72] = "project.read"
+        [72] = "project.read",
+        [73] = "server.logs.read"
     };
 
     /// <summary>op 作用域声明（auth/global/project/server），由 ops.yaml opMeta 生成。</summary>
@@ -566,7 +571,8 @@ public static class ProtocolConstants
         [69] = "project",
         [70] = "project",
         [71] = "project",
-        [72] = "project"
+        [72] = "project",
+        [73] = "server"
     };
 
     /// <summary>project op 守卫（由 ops.yaml opMeta 生成）：最低访问级别与工程 id 来源字段。</summary>
@@ -688,7 +694,8 @@ public static class ProtocolConstants
         [69] = "none",
         [70] = "none",
         [71] = "none",
-        [72] = "none"
+        [72] = "none",
+        [73] = "none"
     };
 
     /// <summary>结果形态（collection / single / stream / scalar），用于第 4 类集合可见性规则。</summary>
@@ -765,6 +772,7 @@ public static class ProtocolConstants
         [69] = "single",
         [70] = "collection",
         [71] = "collection",
-        [72] = "collection"
+        [72] = "collection",
+        [73] = "collection"
     };
 }

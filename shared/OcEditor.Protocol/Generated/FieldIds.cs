@@ -337,6 +337,10 @@ public static class FieldIds
     public const int Filter = 350;
     public const int NodeId = 351;
     public const int Items = 352;
+    public const int At = 353;
+    public const int Level = 354;
+    public const int AfterSeq = 355;
+    public const int BeforeSeq = 356;
 
     public static readonly IReadOnlyDictionary<int, string> Names = new Dictionary<int, string>
     {
@@ -668,7 +672,11 @@ public static class FieldIds
         [349] = "sort",
         [350] = "filter",
         [351] = "nodeId",
-        [352] = "items"
+        [352] = "items",
+        [353] = "at",
+        [354] = "level",
+        [355] = "afterSeq",
+        [356] = "beforeSeq"
     };
 
     public static readonly IReadOnlyDictionary<string, int> Ids = new Dictionary<string, int>
@@ -1001,6 +1009,10 @@ public static class FieldIds
         ["sort"] = 349,
         ["filter"] = 350,
         ["nodeId"] = 351,
-        ["items"] = 352
+        ["items"] = 352,
+        ["at"] = 353,
+        ["level"] = 354,
+        ["afterSeq"] = 355,
+        ["beforeSeq"] = 356
     };
 }

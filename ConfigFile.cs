@@ -67,10 +67,15 @@ internal sealed class ConfigFile
         # 审计日志保留天数；0 表示不自动清理
         audit-retain-days: 180
 
+        # 运行日志级别：debug | info | warn | error（debug 输出帧、握手、请求等全部细节）
+        log-level: info
+        # 运行日志文件保留天数（文件位于 <data-dir>/logs/server-YYYY-MM-DD.log；0 表示不自动清理）
+        log-retain-days: 14
+
         # 本机交互式管理控制台：auto | on | off
         console: auto
 
-        # 更细的诊断输出（帧日志、握手细节、机器可读的 OCEDITOR_READY JSON）
+        # 原有用途：机器可读的 OCEDITOR_READY / OCEDITOR_ADMIN 行等（不再控制运行日志级别）
         debug: false
         """;
 
