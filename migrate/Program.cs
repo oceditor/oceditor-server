@@ -1,16 +1,16 @@
 namespace OcEditor.Server;
 
 /// <summary>
-/// 独立升级迁移程序：把 0.3.0（v3/v4/v5）及半迁移状态的数据目录安全迁移到 0.3.1（v8）。
+/// 独立升级迁移程序：把旧版（在 v0.3.0 / v0.3.1 中创建）及半迁移状态的数据目录安全迁移到当前版本（v0.3.3，数据格式 v9）。
 /// 与服务端启动时自动执行的迁移共用同一引擎（SchemaMigrator）。
 /// </summary>
 internal static class Program
 {
-    private const string ToolVersion = "0.3.1";
+    private const string ToolVersion = "0.3.3";
 
     private const string Usage = """
-        oceditor-migrate (C#) 0.3.1  —— OCEditor 数据目录升级迁移程序
-        将 0.3.0（结构版本 v3/v4/v5）或半迁移状态的数据目录迁移到 0.3.1（v8）。
+        oceditor-migrate (C#) 0.3.3  —— OCEditor 数据目录升级迁移程序
+        将旧版数据目录（在 v0.3.0 / v0.3.1 中创建，数据格式 v3/v4/v5/v8）迁移到 v0.3.3（数据格式 v9）。
 
         用法：
           oceditor-migrate [--data-dir <path>] [--dry-run] [--no-backup] [--backup-dir <path>]
@@ -23,10 +23,10 @@ internal static class Program
           --help, -h           显示本帮助
 
         行为：
-          1) 预检结构版本、锁占用与写权限；旧版 0.3.0 服务端仍在占用数据库时会拒绝并提示先停止；
+          1) 预检数据格式版本、锁占用与写权限；旧版服务端仍在占用数据库时会拒绝并提示先停止；
           2) 默认把 oceditor.db / audit.db / auth-epoch 一致性备份到 <data-dir>\migrations\pre-0.3.1-<时间戳>；
           3) 业务库在单个事务内补表/补列/补索引、回填 auth_epoch=0 令牌、写入内置权限角色、
-             迁移工程所有权与设备去重，最后写入 user_version = 8；失败整体回滚；
+             迁移工程所有权与设备去重，最后写入 user_version = 9；失败整体回滚；
           4) 建立/补齐独立审计库 audit.db 并迁移旧业务库 audit_log 历史行；
           5) 迁移后执行完整性校验与结构校验。
 
@@ -34,7 +34,7 @@ internal static class Program
           0  成功（已是最新 / 无需迁移 / 迁移完成 / dry-run 正常）
           2  参数错误
           3  数据目录或数据库不可用、不可写或被其他进程占用
-          4  不支持的结构版本（高于 v8）或不是有效的 SQLite 数据库文件
+          4  不支持的数据格式版本（高于 v9）或不是有效的 SQLite 数据库文件
           5  完整性或迁移后校验失败
           6  迁移执行失败（业务库已回滚）
         """;

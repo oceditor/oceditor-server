@@ -58,7 +58,7 @@ public sealed class MigrationResult
 }
 
 /// <summary>
-/// 0.3.0（v3/v4/v5）→ 0.3.1（v8）升级迁移引擎：
+/// 旧版数据目录（在 v0.3.0 / v0.3.1 中创建）升级到当前版本（v0.3.3，数据格式 v9）的迁移引擎：
 /// 预检（版本/结构差集/占用/可写）→ 一致性备份 → 业务库单事务迁移 → 独立审计库迁移 → 完整性校验。
 /// 全程幂等：对半迁移库按“目标结构差集 + 数据规则”修复，不依赖 user_version 单调推进。
 /// </summary>
@@ -119,7 +119,7 @@ public static class SchemaMigrator
                 {
                     Status = MigrationStatus.UpToDate,
                     ExitCode = MigrationExitCodes.Ok,
-                    Message = $"数据结构已是目标版本 v{DatabaseSchema.Version}，无需迁移",
+                    Message = $"数据结构已是目标版本 {SchemaVersions.Describe(DatabaseSchema.Version)}，无需迁移",
                     FromVersion = fromVersion
                 };
             }
@@ -127,7 +127,7 @@ public static class SchemaMigrator
             var actions = DescribePending(inspection);
             if (options.DryRun)
             {
-                log($"[migrate] 检测到待迁移的数据目录（源结构版本 v{fromVersion}）：");
+                log($"[migrate] 检测到待迁移的数据目录（源数据格式：{SchemaVersions.Describe(fromVersion)}）：");
                 foreach (var action in actions) log($"[migrate]   待办：{action}");
                 log("[migrate] 以上为 --dry-run 结果，未写入任何文件");
                 return new MigrationResult
@@ -140,7 +140,7 @@ public static class SchemaMigrator
                 };
             }
 
-            log($"[migrate] 检测到旧版数据目录（源结构版本 v{fromVersion}），开始升级到 v{DatabaseSchema.Version}…");
+            log($"[migrate] 检测到旧版数据目录（源数据格式：{SchemaVersions.Describe(fromVersion)}），开始升级到 {SchemaVersions.Describe(DatabaseSchema.Version)}…");
 
             // 进程级迁移锁，避免两个迁移/服务端进程同时升级同一目录。
             using var migrationLock = AcquireProcessLock(fullDir);
@@ -172,7 +172,7 @@ public static class SchemaMigrator
 
             if (backupDir is not null) log($"[migrate] 迁移前备份已保存：{backupDir}");
             foreach (var line in actions) log($"[migrate] {line}");
-            log($"[migrate] 已升级到结构版本 v{DatabaseSchema.Version}，完整性校验通过");
+            log($"[migrate] 已升级到 {SchemaVersions.Describe(DatabaseSchema.Version)}，完整性校验通过");
 
             return new MigrationResult
             {
@@ -275,7 +275,7 @@ public static class SchemaMigrator
         var list = new List<string>();
         if (inspection.Version != DatabaseSchema.Version)
         {
-            list.Add($"结构版本 v{inspection.Version} → v{DatabaseSchema.Version}");
+            list.Add($"{SchemaVersions.Describe(inspection.Version)} → {SchemaVersions.Describe(DatabaseSchema.Version)}");
         }
         if (inspection.MissingTables.Count > 0)
         {
@@ -332,7 +332,7 @@ public static class SchemaMigrator
         if (inspection.Version > DatabaseSchema.Version)
         {
             inspection.Fatal =
-                $"数据目录来自更高版本的服务端（结构版本 v{inspection.Version}，本工具仅支持到 v{DatabaseSchema.Version}）；请使用对应版本或先备份";
+                $"数据目录来自更高版本的客户端（{SchemaVersions.Describe(inspection.Version)}，本工具仅支持到 {SchemaVersions.Describe(DatabaseSchema.Version)}）；请使用对应版本或先备份";
             inspection.FatalCode = MigrationExitCodes.UnsupportedVersion;
             return inspection;
         }
