@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞（私密报告）
+    url: https://github.com/oceditor/oceditor-server/security/advisories/new
+    about: 安全问题请走私密渠道，不要公开开 issue
+  - name: 参与贡献 / 提交 PR 前先读
+    url: https://github.com/oceditor/oceditor-server/blob/alpha/CONTRIBUTING.md
+    about: CONTRIBUTING（含 AI PR 政策、分支规则）
