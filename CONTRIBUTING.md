@@ -24,6 +24,9 @@
 4. 向 **`beta`** 开 PR，按 PR 模板填写，并关联相关 issue。
 5. 等 CI 通过 + 维护者 review。
 
+- 外部贡献者（无仓库写入权限）同一时间最多 **3 个 open PR**（含 Draft）——由 GitHub 原生 Pull Request Limits 执行，PR 合并或关闭后名额自动释放。需要同时开更多，请先开 issue 说明，维护者可加白名单。
+
+
 ## AI 参与的 PR（必须遵守）
 
 如果这个 PR 使用了 AI 工具（写代码、写测试、写文档都算），按《AI PR Policy》来：
