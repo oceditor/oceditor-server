@@ -23,6 +23,7 @@
     <Compile Include="..\DatabaseSchema.cs" Link="Shared\DatabaseSchema.cs" />
     <Compile Include="..\BuiltinAccess.cs" Link="Shared\BuiltinAccess.cs" />
     <Compile Include="..\SchemaMigrator.cs" Link="Shared\SchemaMigrator.cs" />
+    <Compile Include="..\SchemaVersions.cs" Link="Shared\SchemaVersions.cs" />
   </ItemGroup>
 
 </Project>
