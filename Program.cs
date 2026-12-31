@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
@@ -1006,7 +1007,7 @@ internal sealed class Session
     }
 
     /// <summary>流上下文表：streamId → (op, actor, scope, verified)，STREAM 每帧校验。</summary>
-    private readonly Dictionary<uint, StreamContext> _streams = new();
+    private readonly ConcurrentDictionary<uint, StreamContext> _streams = new();
     /// <summary>对端地址，仅用于审计日志的 ip 列。</summary>
     private readonly string _peer;
     private readonly string _connectionId;
@@ -1133,33 +1134,20 @@ internal sealed class Session
         finally
         {
             // 断连即回收未完成的上传缓冲与 streamId 生命周期，并写 aborted 审计
-            var abortedUpload = _upload;
-            _upload = null;
-            if (abortedUpload is not null)
+            List<UploadSession> aborted;
+            lock (_uploadSync)
             {
-                try { abortedUpload.Buffer.Dispose(); } catch { }
-                RemoveStreamContext(abortedUpload.StreamId);
-                if (abortedUpload.IdemToken is not null && abortedUpload.IdemKey is not null && abortedUpload.IdemUser is not null)
+                aborted = _uploads.Values.ToList();
+                foreach (var session in aborted)
                 {
-                    try
-                    {
-                        _store.Db.Transaction(() =>
-                            _idempotency.Release(abortedUpload.IdemUser, abortedUpload.IdemKey, abortedUpload.IdemToken));
-                    }
-                    catch
-                    {
-                        // 断连清理阶段忽略幂等占位清理异常
-                    }
+                    RemoveUploadLocked(session);
                 }
-                try
-                {
-                    _guard.WriteAudit(abortedUpload.Actor, abortedUpload.OpId, abortedUpload.Decision,
-                        "complete", "aborted", "connection_closed");
-                }
-                catch
-                {
-                    // 断连清理阶段忽略审计异常
-                }
+                _uploads.Clear();
+            }
+            foreach (var abortedUpload in aborted)
+            {
+                ReleaseUploadIdempotency(abortedUpload);
+                TryWriteUploadAudit(abortedUpload, "aborted", "connection_closed");
             }
             _streams.Clear();
             _registry.Unregister(_connectionId);
@@ -2337,15 +2325,99 @@ internal sealed class Session
         public DateTimeOffset LastActivityAt { get; set; }
         public MemoryStream Buffer { get; } = new();
         public uint NextSeq { get; set; }
+        public Timer? IdleTimer { get; set; }
     }
 
-    private UploadSession? _upload;
+    /// <summary>未完成上传按 streamId 索引，允许同一连接并发多个上传；状态由 _uploadSync 保护。</summary>
+    private readonly object _uploadSync = new();
+    private readonly Dictionary<uint, UploadSession> _uploads = new();
 
     private uint NextStreamId() => (uint)Interlocked.Increment(ref _nextStreamId);
 
     private void RemoveStreamContext(uint streamId)
     {
-        _streams.Remove(streamId);
+        _streams.TryRemove(streamId, out _);
+    }
+
+    /// <summary>调用方必须持有 _uploadSync：按空闲超时与最长持续时间调度下一次回收。</summary>
+    private void ScheduleUploadTimeoutLocked(UploadSession session)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var idleRemaining = session.LastActivityAt.AddMilliseconds(ProtocolConstants.StreamIdleTimeoutMs) - now;
+        var maxRemaining = session.StartedAt.AddMilliseconds(ProtocolConstants.StreamMaxDurationMs) - now;
+        var due = idleRemaining < maxRemaining ? idleRemaining : maxRemaining;
+        if (due < TimeSpan.Zero) due = TimeSpan.Zero;
+        if (session.IdleTimer is null)
+        {
+            session.IdleTimer = new Timer(_ => OnUploadTimeout(session), null, due, Timeout.InfiniteTimeSpan);
+        }
+        else
+        {
+            session.IdleTimer.Change(due, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    /// <summary>调用方必须持有 _uploadSync：移除上传会话并释放缓冲、定时器与流上下文。</summary>
+    private void RemoveUploadLocked(UploadSession session)
+    {
+        _uploads.Remove(session.StreamId);
+        RemoveStreamContext(session.StreamId);
+        var timer = session.IdleTimer;
+        session.IdleTimer = null;
+        if (timer is not null)
+        {
+            try { timer.Dispose(); } catch { }
+        }
+        try { session.Buffer.Dispose(); } catch { }
+    }
+
+    private void ReleaseUploadIdempotency(UploadSession session)
+    {
+        if (session.IdemToken is null || session.IdemKey is null || session.IdemUser is null) return;
+        try
+        {
+            _store.Db.Transaction(() => _idempotency.Release(session.IdemUser, session.IdemKey, session.IdemToken));
+        }
+        catch
+        {
+            // 清理阶段忽略幂等占位清理异常
+        }
+    }
+
+    private void TryWriteUploadAudit(UploadSession session, string result, string? errorCode)
+    {
+        try
+        {
+            _guard.WriteAudit(session.Actor, session.OpId, session.Decision, "complete", result, errorCode);
+        }
+        catch
+        {
+            // 清理阶段忽略审计异常
+        }
+    }
+
+    /// <summary>无人继续发送 STREAM 帧时也能按空闲/最长持续时间回收上传会话，避免占住上传通道。</summary>
+    private void OnUploadTimeout(UploadSession session)
+    {
+        var reason = string.Empty;
+        lock (_uploadSync)
+        {
+            if (!_uploads.TryGetValue(session.StreamId, out var current) || !ReferenceEquals(current, session)) return;
+            var now = DateTimeOffset.UtcNow;
+            var idleExpired = now - session.LastActivityAt > TimeSpan.FromMilliseconds(ProtocolConstants.StreamIdleTimeoutMs);
+            var maxExpired = now - session.StartedAt > TimeSpan.FromMilliseconds(ProtocolConstants.StreamMaxDurationMs);
+            if (!idleExpired && !maxExpired)
+            {
+                // 定时器提前触发（时钟精度等）：按剩余时间重新调度
+                ScheduleUploadTimeoutLocked(session);
+                return;
+            }
+            reason = maxExpired ? "max_duration" : "idle_timeout";
+            RemoveUploadLocked(session);
+        }
+        ReleaseUploadIdempotency(session);
+        TryWriteUploadAudit(session, "aborted", reason);
+        ServerLog.Info("net", $"连接 {_connectionId} 上传流超时回收 streamId={session.StreamId} reason={reason}");
     }
 
     private async Task BeginUploadAsync(
@@ -2361,11 +2433,6 @@ internal sealed class Session
     {
         try
         {
-            if (_upload is not null)
-            {
-                throw new RpcException(ProtocolConstants.ErrorIds.InvalidRequest, "已有上传进行中");
-            }
-
             UploadSession session;
             if (frame.OpId == ProtocolConstants.OpIds.AssetsUpload)
             {
@@ -2447,20 +2514,24 @@ internal sealed class Session
                 };
             }
 
-            _upload = session;
-            _streams[session.StreamId] = new StreamContext
+            lock (_uploadSync)
             {
-                StreamId = session.StreamId,
-                OpId = frame.OpId,
-                Actor = actor,
-                Scope = decision.TargetScopes.ToList(),
-                Verified = true,
-                IsUpload = true,
-                ReqId = frame.ReqId,
-                ProjectId = session.ProjectId,
-                ConnEpoch = frame.ConnEpoch,
-                CreatedAt = DateTimeOffset.UtcNow
-            };
+                _uploads[session.StreamId] = session;
+                _streams[session.StreamId] = new StreamContext
+                {
+                    StreamId = session.StreamId,
+                    OpId = frame.OpId,
+                    Actor = actor,
+                    Scope = decision.TargetScopes.ToList(),
+                    Verified = true,
+                    IsUpload = true,
+                    ReqId = frame.ReqId,
+                    ProjectId = session.ProjectId,
+                    ConnEpoch = frame.ConnEpoch,
+                    CreatedAt = DateTimeOffset.UtcNow
+                };
+                ScheduleUploadTimeoutLocked(session);
+            }
             await SendResultAsync(frame.ReqId, new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["uploadReady"] = true,
@@ -2483,107 +2554,118 @@ internal sealed class Session
     {
         _lastResponseWasError = false;
         _lastErrorCode = null;
-        var upload = _upload;
-        // 每帧按 streamId 查询流上下文表并校验 (op, actor, scope, verified, reqId, projectId, epoch)
-        var hasContext = frame.StreamId is not null &&
-                         _streams.TryGetValue(frame.StreamId.Value, out var streamContext) &&
-                         streamContext.Verified &&
-                         streamContext.IsUpload &&
-                         streamContext.ReqId == upload?.ReqId &&
-                         string.Equals(streamContext.ProjectId, upload?.ProjectId, StringComparison.Ordinal) &&
-                         streamContext.ConnEpoch == upload?.Epoch;
-        if (upload is null || !hasContext || frame.StreamId != upload.StreamId || frame.Seq != upload.NextSeq ||
-            frame.ReqId != upload.ReqId ||
-            (frame.OpId != 0 && frame.OpId != upload.OpId) ||
-            _streams[frame.StreamId!.Value].OpId != upload.OpId ||
-            _streams[frame.StreamId.Value].Actor.UserId != upload.Actor.UserId ||
-            _streams[frame.StreamId.Value].Actor.Kind != upload.Actor.Kind ||
-            !string.Equals(_streams[frame.StreamId.Value].ProjectId, upload.ProjectId, StringComparison.Ordinal))
-        {
-            throw new ProtocolException("非法的 STREAM 帧（上下文不匹配、未校验、换项目或 seq 不连续）");
-        }
-
+        UploadSession? upload = null;
         try
         {
-            var now = DateTimeOffset.UtcNow;
-            if (now - upload.LastActivityAt > TimeSpan.FromMilliseconds(ProtocolConstants.StreamIdleTimeoutMs) ||
-                now - upload.StartedAt > TimeSpan.FromMilliseconds(ProtocolConstants.StreamMaxDurationMs))
+            byte[]? completed = null;
+            lock (_uploadSync)
             {
-                _upload = null;
-                RemoveStreamContext(upload.StreamId);
-                upload.Buffer.Dispose();
-                throw new RpcException(ProtocolConstants.ErrorIds.InvalidUpload, "上传流超时");
-            }
-            upload.LastActivityAt = now;
-            if (upload.Buffer.Length + frame.Payload.Length > upload.MaxBytes)
-            {
-                if (upload.OpId == ProtocolConstants.OpIds.ImportUpload)
+                // 每帧按 streamId 查询上传会话与流上下文表并校验 (op, actor, scope, verified, reqId, projectId, epoch)
+                if (frame.StreamId is null ||
+                    !_uploads.TryGetValue(frame.StreamId.Value, out var current) ||
+                    !_streams.TryGetValue(frame.StreamId.Value, out var streamContext))
                 {
-                    throw new RpcException(ProtocolConstants.ErrorIds.PayloadTooLarge,
-                        "工程包超过大小上限",
+                    throw new ProtocolException("非法的 STREAM 帧（上下文不匹配、未校验、换项目或 seq 不连续）");
+                }
+                upload = current;
+                if (!streamContext.Verified ||
+                    !streamContext.IsUpload ||
+                    streamContext.ReqId != upload.ReqId ||
+                    !string.Equals(streamContext.ProjectId, upload.ProjectId, StringComparison.Ordinal) ||
+                    streamContext.ConnEpoch != upload.Epoch ||
+                    frame.StreamId != upload.StreamId ||
+                    frame.Seq != upload.NextSeq ||
+                    frame.ReqId != upload.ReqId ||
+                    (frame.OpId != 0 && frame.OpId != upload.OpId) ||
+                    streamContext.OpId != upload.OpId ||
+                    streamContext.Actor.UserId != upload.Actor.UserId ||
+                    streamContext.Actor.Kind != upload.Actor.Kind)
+                {
+                    throw new ProtocolException("非法的 STREAM 帧（上下文不匹配、未校验、换项目或 seq 不连续）");
+                }
+                var now = DateTimeOffset.UtcNow;
+                if (now - upload.LastActivityAt > TimeSpan.FromMilliseconds(ProtocolConstants.StreamIdleTimeoutMs) ||
+                    now - upload.StartedAt > TimeSpan.FromMilliseconds(ProtocolConstants.StreamMaxDurationMs))
+                {
+                    throw new RpcException(ProtocolConstants.ErrorIds.InvalidUpload, "上传流超时");
+                }
+                upload.LastActivityAt = now;
+                if (upload.Buffer.Length + frame.Payload.Length > upload.MaxBytes)
+                {
+                    if (upload.OpId == ProtocolConstants.OpIds.ImportUpload)
+                    {
+                        throw new RpcException(ProtocolConstants.ErrorIds.PayloadTooLarge,
+                            "工程包超过大小上限",
+                            new Dictionary<string, object?>(StringComparer.Ordinal) { ["maxBytes"] = upload.MaxBytes });
+                    }
+                    throw new RpcException(ProtocolConstants.ErrorIds.AssetTooLarge,
+                        "资产超过大小上限",
                         new Dictionary<string, object?>(StringComparer.Ordinal) { ["maxBytes"] = upload.MaxBytes });
                 }
-                throw new RpcException(ProtocolConstants.ErrorIds.AssetTooLarge,
-                    "资产超过大小上限",
-                    new Dictionary<string, object?>(StringComparer.Ordinal) { ["maxBytes"] = upload.MaxBytes });
+                upload.Buffer.Write(frame.Payload);
+                upload.NextSeq++;
+                if (frame.More)
+                {
+                    ScheduleUploadTimeoutLocked(upload);
+                    return;
+                }
+                completed = upload.Buffer.ToArray();
+                RemoveUploadLocked(upload);
             }
-            upload.Buffer.Write(frame.Payload);
-            upload.NextSeq++;
-            if (frame.More) return;
 
-            var bytes = upload.Buffer.ToArray();
-            _upload = null;
-            RemoveStreamContext(upload.StreamId);
-            upload.Buffer.Dispose();
-            if (upload.DeclaredSize != bytes.Length)
+            var session = upload!;
+            var bytes = completed!;
+            if (session.DeclaredSize != bytes.Length)
             {
                 throw new RpcException(ProtocolConstants.ErrorIds.InvalidUpload, "声明大小与实际内容不一致");
             }
 
             object? result = null;
             GuardDecision? finalDecision = null;
-            using (RowLockManager.Acquire(_guard.BuildLockKeys(upload.Actor, upload.OpId, upload.InitialPayload)))
+            using (RowLockManager.Acquire(_guard.BuildLockKeys(session.Actor, session.OpId, session.InitialPayload)))
             {
                 _store.Db.Transaction(() =>
                 {
-                    finalDecision = _guard.Evaluate(upload.Actor, upload.OpId, upload.InitialPayload);
+                    finalDecision = _guard.Evaluate(session.Actor, session.OpId, session.InitialPayload);
                     if (!finalDecision.Allowed)
                     {
                         throw new RpcException(finalDecision.ErrorCode, finalDecision.Message, finalDecision.Details);
                     }
-                    if (upload.OpId == ProtocolConstants.OpIds.ImportUpload)
+                    if (session.OpId == ProtocolConstants.OpIds.ImportUpload)
                     {
-                        var imported = ImportPackage(bytes, upload.ProjectId, upload.Overwrite);
-                        var importedId = imported.GetValueOrDefault("id") as string ?? upload.ProjectId;
+                        var imported = ImportPackage(bytes, session.ProjectId, session.Overwrite);
+                        var importedId = imported.GetValueOrDefault("id") as string ?? session.ProjectId;
                         if (_session is not null)
                         {
                             _access.AssignOwnerIfUnclaimed(importedId, _session.UserId);
                             _audit.Write(_session.UserId, "project.import", importedId, ip: _peer,
                                 details: new Dictionary<string, object?>(StringComparer.Ordinal)
                                 {
-                                    ["kind"] = upload.Overwrite ? "overwrite" : "create"
+                                    ["kind"] = session.Overwrite ? "overwrite" : "create"
                                 });
                         }
                         result = imported;
                     }
                     else
                     {
-                        result = _store.PutAsset(upload.ProjectId, upload.Name, upload.Mime, bytes);
+                        result = _store.PutAsset(session.ProjectId, session.Name, session.Mime, bytes);
                     }
-                    if (upload.IdemToken is not null && upload.IdemKey is not null && upload.IdemUser is not null)
+                    if (session.IdemToken is not null && session.IdemKey is not null && session.IdemUser is not null)
                     {
-                        _idempotency.Complete(upload.IdemUser, upload.IdemKey, upload.IdemToken, 0, JsonValues.Stringify(result));
+                        _idempotency.Complete(session.IdemUser, session.IdemKey, session.IdemToken, 0, JsonValues.Stringify(result));
                     }
                 });
             }
-            CompleteAudit(upload.OpId, upload.Actor, finalDecision ?? upload.Decision);
-            await SendResultAsync(upload.ReqId, result, cancellationToken);
+            CompleteAudit(session.OpId, session.Actor, finalDecision ?? session.Decision);
+            await SendResultAsync(session.ReqId, result, cancellationToken);
         }
         catch (RpcException error)
         {
-            _upload = null;
-            RemoveStreamContext(upload.StreamId);
-            upload.Buffer.Dispose();
+            if (upload is null) throw;
+            lock (_uploadSync)
+            {
+                RemoveUploadLocked(upload);
+            }
             if (upload.IdemToken is not null && upload.IdemKey is not null && upload.IdemUser is not null)
             {
                 var envelope = new Dictionary<string, object?>(StringComparer.Ordinal)
