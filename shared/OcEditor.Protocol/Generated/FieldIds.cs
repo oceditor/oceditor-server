@@ -341,6 +341,12 @@ public static class FieldIds
     public const int Level = 354;
     public const int AfterSeq = 355;
     public const int BeforeSeq = 356;
+    public const int ExportImage = 357;
+    public const int AllowExport = 358;
+    public const int ForceWatermark = 359;
+    public const int Watermark = 360;
+    public const int WatermarkText = 361;
+    public const int WatermarkOpacity = 362;
 
     public static readonly IReadOnlyDictionary<int, string> Names = new Dictionary<int, string>
     {
@@ -676,7 +682,13 @@ public static class FieldIds
         [353] = "at",
         [354] = "level",
         [355] = "afterSeq",
-        [356] = "beforeSeq"
+        [356] = "beforeSeq",
+        [357] = "exportImage",
+        [358] = "allowExport",
+        [359] = "forceWatermark",
+        [360] = "watermark",
+        [361] = "watermarkText",
+        [362] = "watermarkOpacity"
     };
 
     public static readonly IReadOnlyDictionary<string, int> Ids = new Dictionary<string, int>
@@ -1013,6 +1025,12 @@ public static class FieldIds
         ["at"] = 353,
         ["level"] = 354,
         ["afterSeq"] = 355,
-        ["beforeSeq"] = 356
+        ["beforeSeq"] = 356,
+        ["exportImage"] = 357,
+        ["allowExport"] = 358,
+        ["forceWatermark"] = 359,
+        ["watermark"] = 360,
+        ["watermarkText"] = 361,
+        ["watermarkOpacity"] = 362
     };
 }
